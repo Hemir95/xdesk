@@ -23,7 +23,9 @@
     <string name="xd_bl_about_termux_note">Termux 里的桌面和它分开，照常能用。两边可以同时运行，外接屏一次显示一个，在启动台里切换。</string>
     <string name="xd_bl_graphics">图形</string>
     <string name="xd_bl_gpu">显卡加速（骁龙）</string>
-    <string name="xd_bl_gpu_note">OpenGL 经 Zink 走 Turnip。关掉：软件渲染</string>
+    <string name="xd_bl_gpu_note">OpenGL 使用 Zink，关闭后使用软件渲染。</string>
+    <string name="xd_bl_vendor">高通原生 Vulkan</string>
+    <string name="xd_bl_vendor_note">下次启动时测试手机驱动。测试失败时自动切回 Turnip。</string>
     <string name="xd_bl_gpu_restart">下次启动桌面时生效</string>
     <string name="xd_bl_upkeep">维护</string>
     <string name="xd_bl_space">占用空间</string>

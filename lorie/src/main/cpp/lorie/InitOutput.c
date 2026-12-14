@@ -19,11 +19,14 @@
 #include <libxcvt/libxcvt.h>
 #include <X11/X.h>
 #include <X11/Xmd.h>
+#include <X11/Xatom.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <present.h>
 #include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <dri3.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
@@ -49,6 +52,8 @@
 #endif
 
 #include "lorie.h"
+#include "tick-grid.h"
+#include "tick-handoff.h"
 
 Bool todGlamorAttivo(void);   // tod-glamor.c
 Bool todGlamorPrepara(ScreenPtr screen);
@@ -56,23 +61,25 @@ void todGlamorSpegni(void);
 void todGlamorAggiorna(PixmapPtr pixmap, RegionPtr zona);
 PixmapPtr todGlamorCreaRadice(ScreenPtr screen, int width, int height, int depth);
 int todGlamorMaxLato(void);
-struct LorieBuffer *todGlamorRadice(void);
-void todGlamorPubblica(PixmapPtr radice, RegionPtr zona);
+struct LorieBuffer *todGlamorVetrina(int i);
+Bool todGlamorUnaVetrina(PixmapPtr radice);
+Bool todGlamorPubblica(PixmapPtr radice, RegionPtr zona);
+struct LorieBuffer *todGlamorPronta(PixmapPtr radice);
+Bool todGlamorInVolo(PixmapPtr radice);
+void todGlamorMostrata(PixmapPtr radice);
 void *todGlamorStaccaRadice(ScreenPtr screen, PixmapPtr pixmap);
 void todGlamorLiberaRadice(void *radice);
 void todGlamorMisura(uint64_t muro);
-int todGlamorFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets, uint64_t *modifier);
 PixmapPtr todGlamorPixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds, CARD16 width, CARD16 height,
                                  const CARD32 *strides, const CARD32 *offsets, CARD8 depth, CARD8 bpp, CARD64 modifier);
+int todGlamorFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets,
+                           uint64_t *modifier);
 
 #define DRM_FORMAT_MOD_LINEAR 0
-#include "dri3-export.h"
-
-
 
 #define unused __attribute__((unused))
 #define log(prio, ...) __android_log_print(ANDROID_LOG_ ## prio, "LorieNative", __VA_ARGS__)
-// Lines that should also land in xdesk.log (the X server's stderr), which can be read without adb.
+// Lines that should also land in xdesx.log (the X server's stderr), which can be read without adb.
 #define logBoth(prio, fmt, ...) do { log(prio, fmt, ##__VA_ARGS__); dprintf(2, "LorieNative: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 extern DeviceIntPtr lorieMouse, lorieKeyboard;
@@ -115,12 +122,16 @@ typedef struct {
     // walk a list the server thread is changing.
     volatile uint32_t vblank_pending;
     uint64_t current_msc;
+    // The vsync time current_msc counts (CLOCK_MONOTONIC, microseconds). Present is given the two as one pair,
+    // so a client's timebase is the refresh that has happened, not the moment the server read the clock.
+    uint64_t msc_ust;
 
     uint64_t gpuCopySerialCounter;
     uint64_t rootGpuCopyPending;
 
     Bool requestLockHeld;
     Bool awaitRootDamage;
+    Bool frameHeld;   // tod: this refresh's permit, taken from the renderer until the vetrina in flight is shown
 } lorieScreenInfo;
 
 ScreenPtr pScreenPtr;
@@ -155,8 +166,16 @@ typedef struct {
 // tod: con glamor EXA non c'è, quindi nessun dato privato di EXA
 #define LORIE_PIXMAP_PRIV_FROM_PIXMAP(pixmap) (pixmap && !todGlamorAttivo() ? ((LoriePixmapPriv*) exaGetPixmapDriverPrivate(pixmap)) : NULL)
 #define LORIE_BUFFER_FROM_PIXMAP(pixmap) (pixmap && !todGlamorAttivo() ? ((LoriePixmapPriv*) exaGetPixmapDriverPrivate(pixmap))->buffer : NULL)
-// tod: il buffer della radice che l'app mostra (con glamor lo tiene tod-glamor.c)
-#define LORIE_ROOT_BUFFER(pixmap) (todGlamorAttivo() ? todGlamorRadice() : LORIE_BUFFER_FROM_PIXMAP(pixmap))
+
+// tod: the app is given the root's buffer, with glamor its vetrine (tod-glamor.c)
+static void lorieRegisterRoot(void) {
+    if (!todGlamorAttivo()) {
+        lorieRegisterBuffer(LORIE_BUFFER_FROM_PIXMAP((PixmapPtr) pScreenPtr->devPrivate));
+        return;
+    }
+    lorieRegisterBuffer(todGlamorVetrina(0));
+    lorieRegisterBuffer(todGlamorVetrina(1));
+}
 
 static LorieBuffer *lorieEnsureGpuSampleable(PixmapPtr pixmap, int8_t type) {
     LoriePixmapPriv *priv = LORIE_PIXMAP_PRIV_FROM_PIXMAP(pixmap);
@@ -197,7 +216,7 @@ void OsVendorInit(void) {
         dprintf(2, "FATAL: Failed to map server state.\n");
         _exit(1);
     }
-    // Lets an app from another XDesk version see that it can not use this state, see lorie.h.
+    // Lets an app from another xdesx version see that it can not use this state, see lorie.h.
     lorieScreen.state->magic = LORIE_SHARED_STATE_MAGIC;
     lorieScreen.state->version = LORIE_SHARED_STATE_VERSION;
     lorieScreen.state->size = sizeof(*lorieScreen.state);
@@ -239,17 +258,83 @@ void lorieSetRendererWakeupCond(int fd) {
     lorieWakeServer();
 }
 
-// The vsync callback chain runs only while it has something to do: it re-posts itself from the
-// callback as long as there is a connection or a vblank a client is waiting for. Without one it
-// stops, instead of waking the server 60-120 times a second on an idle desktop.
 static AChoreographer* lorieChoreographer = NULL;
 static pthread_mutex_t lorieFrameLock = PTHREAD_MUTEX_INITIALIZER;
 static Bool lorieFrameScheduled = FALSE;
 
+static int desktopRefreshPaused;
+static Bool desktopRefreshEnabled(void) {
+    return !__atomic_load_n(&desktopRefreshPaused, __ATOMIC_ACQUIRE);
+}
+
+// Keep a short tail so related damage, fence completions and cursor changes share
+// one callback chain. Only the server thread examines the X damage region.
+static unsigned desktopTicksLeft;
+static int frameClockIdle;
+// Ticks the Choreographer's callback took but lorieRedraw has not counted yet. The callback publishes the vsync
+// time of each and a running count as one pair, and the server thread counts an MSC for every tick it finds and
+// gives Present the last one's time, so a redraw that runs late still reports the refreshes its ticks stood for.
+// A count and a stamp published as two words can be read a tick apart, and that is an MSC stamped with a vsync
+// it does not count: see tick-handoff.h and the host test (lorie/tests/tick-handoff.c).
+static LorieTickHandoff tickHandoff;
+
+// The tick grid (nanoseconds, on the vsync's clock): the vsync time the next tick is meant for. One interval
+// apart, so a late or an early callback cannot move it; see lorieTickAt (tick-grid.h).
+static uint64_t tickGrid;
+
+// What the frame clock did since lorieFramecounter last printed it: callbacks it saw, ticks it took, and the
+// intervals between them. Written on the Choreographer's thread, printed and cleared on the server's.
+static uint32_t clockCallbacks, clockTicks;
+static uint32_t clockCallbackGaps, clockTickGaps;
+static uint64_t clockCallbackSum, clockCallbackMin = ~0ull, clockCallbackMax;
+static uint64_t clockTickSum, clockTickMin = ~0ull, clockTickMax;
+static uint64_t clockLastCallback, clockLastTick;
+
+static void clockMin(uint64_t *slot, uint64_t value) {
+    uint64_t current = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (value < current &&
+           !__atomic_compare_exchange_n(slot, &current, value, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+static void clockMax(uint64_t *slot, uint64_t value) {
+    uint64_t current = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (value > current &&
+           !__atomic_compare_exchange_n(slot, &current, value, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+// One callback of the frame clock, for lorieFramecounter's five-second line. A gap over a second is a pause of
+// the tick chain (nobody needed a frame) or a stall, not an interval, so it is not counted.
+static void clockSawCallback(uint64_t now) {
+    uint64_t previous = clockLastCallback;
+    clockLastCallback = now;
+    __atomic_add_fetch(&clockCallbacks, 1, __ATOMIC_RELAXED);
+    if (!previous || now <= previous || now - previous >= 1000000000ull)
+        return;
+    __atomic_add_fetch(&clockCallbackSum, now - previous, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&clockCallbackGaps, 1, __ATOMIC_RELAXED);
+    clockMin(&clockCallbackMin, now - previous);
+    clockMax(&clockCallbackMax, now - previous);
+}
+
+// A tick, with the vsync it was taken for: the interval between ticks is what the X screen's rate really is.
+static void clockSawTick(uint64_t vsync) {
+    uint64_t previous = clockLastTick;
+    clockLastTick = vsync;
+    __atomic_add_fetch(&clockTicks, 1, __ATOMIC_RELAXED);
+    if (!previous || vsync <= previous || vsync - previous >= 1000000000ull)
+        return;
+    __atomic_add_fetch(&clockTickSum, vsync - previous, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&clockTickGaps, 1, __ATOMIC_RELAXED);
+    clockMin(&clockTickMin, vsync - previous);
+    clockMax(&clockTickMax, vsync - previous);
+}
+
 static Bool lorieFramesNeeded(void) {
-    // A surface alone is not enough: without a connection the renderer has no server state and
-    // surfaceAvailable is a leftover of the last connection.
-    return conn_fd != -1 || __atomic_load_n(&pvfb->vblank_pending, __ATOMIC_ACQUIRE) != 0;
+    return __atomic_load_n(&pvfb->vblank_pending, __ATOMIC_ACQUIRE) ||
+           (conn_fd != -1 && desktopRefreshEnabled() &&
+            __atomic_load_n(&desktopTicksLeft, __ATOMIC_ACQUIRE) != 0);
 }
 
 // Can be called from any thread: AChoreographer queues the callback on its own looper.
@@ -262,6 +347,21 @@ static void lorieScheduleFrame(void) {
                                          lorieChoreographer);
     }
     pthread_mutex_unlock(&lorieFrameLock);
+}
+
+static void lorieRequestDesktopFrame(void) {
+    if (conn_fd == -1 || !desktopRefreshEnabled())
+        return;
+    if (!__atomic_exchange_n(&desktopTicksLeft, 3, __ATOMIC_ACQ_REL))
+        lorieScheduleFrame();
+}
+
+void lorieSetDesktopRefreshPaused(int paused) {
+    __atomic_store_n(&desktopRefreshPaused, paused, __ATOMIC_RELEASE);
+    if (!paused) {
+        lorieRequestDesktopFrame();
+        lorieScheduleFrame(); // a pause can leave ticks pending with the chain stopped
+    }
 }
 
 void lorieSetChoreographer(AChoreographer* choreographer) {
@@ -279,8 +379,9 @@ void lorieActivityConnected(void) {
     logBoth(INFO, "connected root: %s, renderer CPU relock %s",
             todGlamorAttivo() ? "glamor" : "EXA", pvfb->state->rendererRelock ? "on" : "off");
     lorieSendSharedServerState(pvfb->stateFd);
-    lorieRegisterBuffer(LORIE_ROOT_BUFFER(pScreenPtr->devPrivate));
-    lorieScheduleFrame(); // the chain may have stopped while there was no connection
+    lorieRegisterRoot();
+    lorieRequestDesktopFrame();
+    lorieScheduleFrame(); // reconnect even if the previous connection left ticks pending
 }
 
 static Bool TrueNoop() { return TRUE; }
@@ -385,8 +486,10 @@ void ddxReady(void) {
     pthread_create(&t, NULL, ddxReadyThread, NULL);
 }
 
-void OsVendorFatalError(unused const char *f, unused va_list args) {
-    log(ERROR, f, args);
+// The app sends the server's stderr to a file (XdesxRuntime), so a FatalError reaches logcat only from here - and a
+// crash's "Caught signal N" comes through here too (OsSigHandler's FatalError).
+void OsVendorFatalError(const char *f, va_list args) {
+    __android_log_vprint(ANDROID_LOG_ERROR, "LorieNative", f, args);
 }
 
 #if defined(DDXBEFORERESET)
@@ -405,7 +508,6 @@ void ddxUseMsg(void) {
     ErrorF("-legacy-drawing        use legacy drawing, without using AHardwareBuffers\n");
     ErrorF("-force-bgra            force flipping colours (RGBA->BGRA)\n");
     ErrorF("-disable-dri3          disabling DRI3 support (to let lavapipe work)\n");
-    ErrorF("-force-sysvshm         legacy option (ignored)\n");
     ErrorF("-check-drawing         run server only able to draw some test image (for testing if rendering root window works or not),\n");
     ErrorF("-disable-gpu-present   disable offloading Present copies to the GPU, always use the CPU path\n");
     ErrorF("-tag tag               open this display in a separate Android window identified by tag\n");
@@ -444,11 +546,6 @@ int ddxProcessArgument(unused int argc, unused char *argv[], unused int i) {
 
     if (strcmp(argv[i], "-disable-dri3") == 0) {
         pvfb->dri3 = FALSE;
-        return 1;
-    }
-
-    if (strcmp(argv[i], "-force-sysvshm") == 0) {
-        // Legacy flag. Android cannot safely issue native SysV IPC calls.
         return 1;
     }
 
@@ -520,6 +617,7 @@ void lorieSetCursorVisible(Bool visible) {
 
     pvfb->state->cursor.visible = now;
     pvfb->state->cursor.moved = TRUE;
+    lorieRequestDesktopFrame();
     pthread_cond_signal(rendererCond);
 }
 
@@ -530,6 +628,7 @@ static void lorieMoveCursor(DeviceIntPtr pDev, unused ScreenPtr pScr, int x, int
     pvfb->state->cursor.x = x;
     pvfb->state->cursor.y = y;
     pvfb->state->cursor.moved = TRUE;
+    lorieRequestDesktopFrame();
     // No need to explicitly lock the mutex, it will cause waiting for rendering to be finished.
     // We are simply signaling the renderer in the case if it sleeps.
     pthread_cond_signal(rendererCond);
@@ -588,6 +687,7 @@ static void lorieSetCursor(DeviceIntPtr pDev, unused ScreenPtr pScr, CursorPtr p
         pvfb->state->cursor.width = pvfb->state->cursor.height = 0;
     }
     pvfb->state->cursor.updated = true;
+    lorieRequestDesktopFrame();
     lorie_mutex_unlock(&pvfb->state->cursor.lock, &pvfb->state->cursor.lockingPid);
 
     lorieMoveCursor(NULL, NULL, x0, y0);
@@ -648,33 +748,102 @@ void ddxRequestDone(void) {
     lorieRequestLockRelease();
 }
 
-static void loriePublishRoot(void) {
-    lorie_mutex_lock(&pvfb->state->lock, &pvfb->state->lockingPid, conn_fd);
-    todGlamorPubblica(pScreenPtr->devPrivate, DamageRegion(pvfb->damage));
-    lorie_mutex_unlock(&pvfb->state->lock, &pvfb->state->lockingPid);
-    DamageEmpty(pvfb->damage);
+// tod: the vetrina glamor has finished writing becomes the one the app shows. The lock is held only to switch
+// rootWindowTextureID: the renderer reads it under the lock, so after this it never samples the other vetrina,
+// which the next publish writes. FALSE while the GPU is not done, or the renderer holds the lock for its draw:
+// lorieShowTimer looks again 1 ms later, the X thread does not wait for either.
+static OsTimerPtr lorieShowTimer;
+static Bool lorieShowRoot(void) {
+    PixmapPtr root = pScreenPtr ? pScreenPtr->devPrivate : NULL;
+    LorieBuffer *shown = todGlamorPronta(root);
+
+    if (!shown)
+        return !todGlamorInVolo(root);
+    // The lock is not robust (no EOWNERDEAD in bionic): like lorie_mutex_lock, a lock held by someone else while the
+    // renderer's connection is gone means it died holding it, and lorie_mutex_lock reinitialises it (after 33 ms).
+    // Otherwise the renderer is drawing: look again 1 ms later.
+    if (pthread_mutex_trylock(&pvfb->state->lock)) {
+        if (pvfb->state->lockingPid == getpid() || lorieConnectionAlive(conn_fd))
+            return FALSE;
+        lorie_mutex_lock(&pvfb->state->lock, &pvfb->state->lockingPid, conn_fd);
+    } else
+        pvfb->state->lockingPid = getpid();
+    pvfb->state->rootWindowTextureID = LorieBuffer_description(shown)->id;
     pvfb->state->drawRequested = TRUE;
+    lorie_mutex_unlock(&pvfb->state->lock, &pvfb->state->lockingPid);
+    todGlamorMostrata(root);
+    if (pvfb->frameHeld) {
+        pvfb->frameHeld = FALSE;
+        lorieGrantFrame(&pvfb->state->waitForNextFrame);
+    }
+    pthread_cond_signal(rendererCond);
+    return TRUE;
+}
+
+static CARD32 lorieShowRootTimer(__unused OsTimerPtr timer, __unused CARD32 time, __unused void *arg) {
+    return lorieShowRoot() ? 0 : 1;
+}
+
+// tod: the root's damage into the vetrina the app does not show, without waiting for the GPU. With one vetrina
+// (TERMUX_X11_GLAMOR_VETRINE=1) it is the shown one: written under the lock, waiting, as before.
+// FALSE while the last publish is not shown yet: the damage stays for the next one.
+static Bool loriePublishRoot(void) {
+    PixmapPtr root = pScreenPtr->devPrivate;
+    Bool one = todGlamorUnaVetrina(root), queued;
+
+    if (one)
+        lorie_mutex_lock(&pvfb->state->lock, &pvfb->state->lockingPid, conn_fd);
+    queued = todGlamorPubblica(root, DamageRegion(pvfb->damage));
+    if (one)
+        lorie_mutex_unlock(&pvfb->state->lock, &pvfb->state->lockingPid);
+    if (!queued)
+        return FALSE;
+    DamageEmpty(pvfb->damage);
+    // A cursor move would have the renderer spend this refresh on the old vetrina, and the new one would wait for the
+    // next refresh. The X server takes the permit back until the new one is shown (as the lock held the renderer back
+    // while the old publish waited for the GPU); the next tick grants it again in any case.
+    if (lorieClaimFrame(&pvfb->state->waitForNextFrame))
+        pvfb->frameHeld = TRUE;
+    if (!lorieShowRoot())
+        lorieShowTimer = TimerSet(lorieShowTimer, 0, 1, lorieShowRootTimer, NULL);
+    return TRUE;
 }
 
 static void lorieBlockHandler(__unused void *data, __unused void *timeout) {
     ddxRequestDone();
 
+    if (pvfb->damage && pvfb->state->surfaceAvailable &&
+        RegionNotEmpty(DamageRegion(pvfb->damage)))
+        lorieRequestDesktopFrame();
+
     // A redirected window's Present can run during vblank, with composition
     // reaching the root later in the same refresh. Publish after dispatch,
     // once the root actually has damage, while this refresh is still usable.
-    if (!pvfb->awaitRootDamage || !RegionNotEmpty(DamageRegion(pvfb->damage)))
+    if (!desktopRefreshEnabled() || !pvfb->awaitRootDamage || !RegionNotEmpty(DamageRegion(pvfb->damage)))
         return;
-    pvfb->awaitRootDamage = FALSE;
     if (!lorieConnectionAlive(conn_fd) || !pvfb->state->surfaceAvailable ||
-        !lorieFrameAvailable(&pvfb->state->waitForNextFrame))
+        !lorieFrameAvailable(&pvfb->state->waitForNextFrame)) {
+        pvfb->awaitRootDamage = FALSE;
         return;
-
-    LorieBuffer *rootBuffer = todGlamorRadice();
-    if (rootBuffer) {
-        loriePublishRoot();
-        pvfb->state->rootWindowTextureID = LorieBuffer_description(rootBuffer)->id;
-        pthread_cond_signal(rendererCond);
     }
+    // tod: while the last publish is not shown this is tried again on later wakes (lorieShowTimer brings them)
+    if (loriePublishRoot())
+        pvfb->awaitRootDamage = FALSE;
+}
+
+// Present's media stream counter continues to describe elapsed refreshes even
+// while there are no callbacks. Keep the existing per-tick pacing while active,
+// with the timestamp moved on the same grid as the counter: the pair stays a pair.
+static uint64_t syncIdleMsc(uint64_t now) {
+    if (!__atomic_load_n(&frameClockIdle, __ATOMIC_ACQUIRE) ||
+        !pvfb->msc_ust || !pvfb->vblank_interval || now <= pvfb->msc_ust)
+        return 0;
+    uint64_t elapsed = (now - pvfb->msc_ust) / pvfb->vblank_interval;
+    if (!elapsed)
+        return 0;
+    pvfb->current_msc += elapsed;
+    pvfb->msc_ust += elapsed * pvfb->vblank_interval;
+    return elapsed;
 }
 
 static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
@@ -684,17 +853,29 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
 
     pvfb->awaitRootDamage = FALSE;
     lorieRequestLockRelease();
-    pvfb->current_msc++;
+    // Present's clock: the ticks this redraw stands for, each stamped with the vsync it was taken at -- not
+    // with the moment this work proc finally ran, which is what Present would otherwise time its whole
+    // timebase from. One redraw after a stall counts every tick queued behind it.
+    uint64_t now = GetTimeInMicros();
+    uint64_t ust;
+    unsigned ticks = lorieTickTake(&tickHandoff, now, &ust);
+    syncIdleMsc(now);
+    pvfb->current_msc += ticks;
+    pvfb->msc_ust = ust;
+    __atomic_store_n(&frameClockIdle, 0, __ATOMIC_RELEASE);
     loriePerformVblanks();
 
     lorieGrantFrame(&pvfb->state->waitForNextFrame);
+    pvfb->frameHeld = FALSE;
+
+    // Keep Present client fences moving without publishing an invisible root.
+    if (!desktopRefreshEnabled()) return TRUE;
 
     // tod: prova sul server senza app (:5): la copia nella vetrina a ogni fotogramma come sul desktop vero
     if (todGlamorAttivo() && getenv("TOD_PUBBLICA_SEMPRE")) {
-        if (RegionNotEmpty(DamageRegion(pvfb->damage)) && todGlamorRadice()) {
-            todGlamorPubblica(pScreenPtr->devPrivate, DamageRegion(pvfb->damage));
-            DamageEmpty(pvfb->damage);
-        }
+        lorieShowRoot();
+        if (RegionNotEmpty(DamageRegion(pvfb->damage)))
+            loriePublishRoot();
         return TRUE;
     }
 
@@ -704,18 +885,14 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
     nonEmpty = RegionNotEmpty(DamageRegion(pvfb->damage));
 
     if (todGlamorAttivo()) {
-        // tod: con glamor l'app legge la vetrina della radice, aggiornata qui una volta per fotogramma
-        LorieBuffer *rootBuffer = todGlamorRadice();
-        if (!rootBuffer)
-            return TRUE;
-        if (nonEmpty)
-            loriePublishRoot();
-        else
+        // tod: con glamor l'app legge una vetrina della radice, aggiornata qui una volta per fotogramma al più.
+        // rootWindowTextureID changes only in lorieShowRoot, under the lock. A publish still in flight, or damage
+        // arriving later in this refresh, is published from lorieBlockHandler.
+        lorieShowRoot();
+        if (!nonEmpty || !loriePublishRoot())
             pvfb->awaitRootDamage = TRUE;
-        if (pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated) {
-            pvfb->state->rootWindowTextureID = LorieBuffer_description(rootBuffer)->id;
+        if (pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated)
             pthread_cond_signal(rendererCond);
-        }
         return TRUE;
     }
 
@@ -886,6 +1063,33 @@ static CARD32 lorieFramecounter(unused OsTimerPtr timer, unused CARD32 time, unu
             (unsigned long long) dmaBufSyncs, (unsigned long long) dmaBufSyncWaits, (unsigned long long) dmaBufSyncMaxWaitUs);
     dmaBufSyncs = dmaBufSyncWaits = dmaBufSyncMaxWaitUs = 0;
 
+    // The frame clock as the ticks saw it: what Chrome's rAF clock is made of. A tick interval longer than the
+    // screen's own interval is a tick the looper did not deliver a callback for, so these two lines say whether
+    // a low frame rate is the panel, the callback chain or the rate the X screen paces at.
+    unsigned callbacks = __atomic_exchange_n(&clockCallbacks, 0, __ATOMIC_ACQ_REL);
+    unsigned ticks = __atomic_exchange_n(&clockTicks, 0, __ATOMIC_ACQ_REL);
+    uint64_t callbackSum = __atomic_exchange_n(&clockCallbackSum, 0, __ATOMIC_ACQ_REL);
+    uint64_t callbackMin = __atomic_exchange_n(&clockCallbackMin, ~0ull, __ATOMIC_ACQ_REL);
+    uint64_t callbackMax = __atomic_exchange_n(&clockCallbackMax, 0, __ATOMIC_ACQ_REL);
+    uint64_t tickSum = __atomic_exchange_n(&clockTickSum, 0, __ATOMIC_ACQ_REL);
+    uint64_t tickMin = __atomic_exchange_n(&clockTickMin, ~0ull, __ATOMIC_ACQ_REL);
+    uint64_t tickMax = __atomic_exchange_n(&clockTickMax, 0, __ATOMIC_ACQ_REL);
+    if (callbacks) {
+        unsigned callbackGaps = __atomic_exchange_n(&clockCallbackGaps, 0, __ATOMIC_ACQ_REL);
+        unsigned tickGaps = __atomic_exchange_n(&clockTickGaps, 0, __ATOMIC_ACQ_REL);
+        log(INFO, "frame clock: %u callbacks in 5.0 seconds, %llu/%llu/%llu us apart (mean/min/max), and "
+                  "%u ticks, %llu/%llu/%llu us apart, on a %u Hz screen",
+            callbacks,
+            (unsigned long long) (callbackGaps ? callbackSum / callbackGaps : 0),
+            (unsigned long long) (callbackGaps ? callbackMin : 0),
+            (unsigned long long) (callbackGaps ? callbackMax : 0),
+            ticks,
+            (unsigned long long) (tickGaps ? tickSum / tickGaps : 0),
+            (unsigned long long) (tickGaps ? tickMin : 0),
+            (unsigned long long) (tickGaps ? tickMax : 0),
+            (unsigned) pvfb->root.framerate);
+    }
+
     if (pvfb->state->renderedFrames || gpuCopyAttempts)
         log(INFO, gpuCopyAttempts ? "%d frames in 5.0 seconds = %.1f FPS, %llu/%llu present copies offloaded to GPU (CPU fallback: %llu too many rects, %llu queue full, %llu other)"
                                    : "%d frames in 5.0 seconds = %.1f FPS",
@@ -922,7 +1126,7 @@ static Bool lorieCreateScreenResources(ScreenPtr pScreen) {
     TimerSet(NULL, 0, 1000, lorieHeartbeat, NULL);
     RegisterBlockAndWakeupHandlers(lorieBlockHandler, (ServerWakeupHandlerProcPtr) NoopDDA, NULL);
 
-    lorieRegisterBuffer(LORIE_ROOT_BUFFER(pScreenPtr->devPrivate));
+    lorieRegisterRoot();
 
     return TRUE;
 }
@@ -939,6 +1143,8 @@ static Bool lorieCloseScreen(ScreenPtr pScreen) {
         free(vblank);
     }
     __atomic_store_n(&pvfb->vblank_pending, 0, __ATOMIC_RELEASE);
+    TimerFree(lorieShowTimer);   // tod: a pending show belongs to this generation's root
+    lorieShowTimer = NULL;
 
     if (todGlamorAttivo()) {
         // tod: con glamor la radice la distrugge la chiusura stessa (glamor rimette prima i suoi DestroyPixmap;
@@ -1056,7 +1262,7 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
         pScreen->DestroyPixmap(oldPixmap);
     }
 
-    lorieRegisterBuffer(LORIE_ROOT_BUFFER(pScreenPtr->devPrivate));
+    lorieRegisterRoot();
 
     pScreen->ResizeWindow(pScreen->root, 0, 0, width, height, NULL);
     RegionReset(&pScreen->root->winSize, &box);
@@ -1067,6 +1273,21 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
     lorieVidModeUpdate(pScreen, pvfb->root.framerate);
     update_desktop_dimensions();
     pvfb->state->cursor.moved = TRUE;
+    lorieRequestDesktopFrame();
+
+    // tod: the renderer refuses the old root's vetrina at the new size and waits for another one, which only a
+    // shown publish gives. Show the whole new root now: waiting for damage and a refresh tick left the screen frozen
+    // or black after a resize under a fullscreen game that did not redraw (phone to HDMI, render scale).
+    if (todGlamorAttivo()) {
+        RegionRec all;
+        RegionInit(&all, &box, 1);
+        if (todGlamorPubblica(newPixmap, &all)) {
+            DamageEmpty(pvfb->damage);
+            if (!lorieShowRoot())
+                lorieShowTimer = TimerSet(lorieShowTimer, 0, 1, lorieShowRootTimer, NULL);
+        }
+        RegionUninit(&all);
+    }
 
     return TRUE;
 }
@@ -1133,11 +1354,11 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused 
     // Upstream needs this only to interrupt ospoll_wait.
     eventfd_t dummy;
     eventfd_read(fd, &dummy);
-    // XDesk: requests from Java threads for the X windows (xwindows.c), taken here on the server thread
+    // xdesx: requests from Java threads for the X windows (xwindows.c), taken here on the server thread
     lorieDrainWindowsRequests();
 }
 
-void lorieChoreographerFrameCallback(__unused long t, __unused AChoreographer* d) {
+void lorieChoreographerFrameCallback(long t, __unused AChoreographer* d) {
     Bool more;
 
     pthread_mutex_lock(&lorieFrameLock);
@@ -1155,30 +1376,46 @@ void lorieChoreographerFrameCallback(__unused long t, __unused AChoreographer* d
         // These ticks follow the phone's own screen, whatever the X display is. When the phone
         // refreshes faster than the X screen's reported rate, only one tick per X frame is used
         // (this used to be limited to 30 Hz and less); a slower phone can not be sped up here.
-        // The margin is an eighth of a frame, so that vsync jitter can't push a tick into the
-        // next one.
-        static uint64_t lastTick;
-        uint64_t now = GetTimeInMicros();
-        if (now - lastTick >= pvfb->vblank_interval - pvfb->vblank_interval / 8) {
-            lastTick = now;
+        //
+        // The grid decides which callback is a tick (tick-grid.h has the reasoning and the host test): it is
+        // measured on the vsync's own timestamps (frameTimeNanos, the same clock as GetTimeInMicros), never on
+        // when the callback happened to run.
+        uint64_t interval = lorieTickIntervalNs(pvfb->root.framerate);
+        uint64_t now = t > 0 ? (uint64_t) t : GetTimeInMicros() * 1000;
+        uint64_t vsync;
+
+        clockSawCallback(now);
+        vsync = lorieTickAt(&tickGrid, interval, now);
+        if (vsync) {
+            clockSawTick(vsync);
+            // The vsync this tick counts is the one the grid names: lorieRedraw hands it to Present unchanged
+            // (on the server thread, after this), and advances the counter by the ticks published here.
+            lorieTickPublish(&tickHandoff, vsync / 1000);
+            if (__atomic_load_n(&desktopTicksLeft, __ATOMIC_ACQUIRE))
+                __atomic_sub_fetch(&desktopTicksLeft, 1, __ATOMIC_ACQ_REL);
             QueueWorkProc(lorieRedraw, NULL, NULL);
             lorieWakeServer();
         }
         lorieScheduleFrame();
+    } else {
+        __atomic_store_n(&frameClockIdle, 1, __ATOMIC_RELEASE);
     }
 }
 
 static PixmapPtr loriePixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds, CARD16 width, CARD16 height,
                                     const CARD32 *strides, const CARD32 *offsets, CARD8 depth, CARD8 bpp, CARD64 modifier);
+static int lorieFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets,
+                              uint64_t *modifier);
 /** What gpuPresentDisabled was before glamor took Present's copies over: EXA gets it back. */
 static Bool lorieGpuPresentWasDisabled;
 
-// XDesk: glamor is on by default and EXA was the screen before: when glamor can not start, the screen is EXA's,
+// xdesx: glamor is on by default and EXA was the screen before: when glamor can not start, the screen is EXA's,
 // with EXA's DRI3 import and Present copies again (audit, 17 November: glamor's import was left, and crashed)
 static Bool lorieWithoutGlamor(ScreenPtr pScreen) {
     log(ERROR, "tod-glamor: glamor could not start, drawing with EXA (the CPU) as before");
     todGlamorSpegni();
     lorieDri3Info.pixmap_from_fds = loriePixmapFromFds;
+    lorieDri3Info.fds_from_pixmap = lorieFdsFromPixmap;
     pvfb->gpuPresentDisabled = lorieGpuPresentWasDisabled;
     return exaDriverInit(pScreen, &lorieExa);
 }
@@ -1197,6 +1434,7 @@ static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **ar
         // tod: con glamor niente copie Present sulla GPU dell'app (usano i dati di EXA) e DRI3 importato da glamor
         pvfb->gpuPresentDisabled = TRUE;
         lorieDri3Info.pixmap_from_fds = todGlamorPixmapFromFds;
+        lorieDri3Info.fds_from_pixmap = todGlamorFdsFromPixmap;   // answers 0 (BadPixmap) without glamor
     }
 
     if (eventFd == -1)
@@ -1237,10 +1475,46 @@ static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **ar
     return TRUE;
 }                               /* end lorieScreenInit */
 
-void lorieConfigureNotify(int width, int height, int framerate, int dpi, size_t name_size, char* name) {
+// xdesx: the frame rate limit in force (0: none) on the root as _XDESX_FRAME_CAP. The Present/vblank pace only holds
+// clients that wait for vblank; xdesx's Vulkan WSI layer reads this to hold the others (Zink with vblank_mode=0,
+// MAILBOX/IMMEDIATE). Written on every configure (rare, never per frame), so a server reset gets it back too.
+static void lorieSetFrameCap(ScreenPtr pScreen, int cap) {
+    static const char atomName[] = "_XDESX_FRAME_CAP";
+    static int logged = -1;
+    CARD32 value = cap > 0 ? cap : 0;
+    Atom atom = MakeAtom(atomName, sizeof(atomName) - 1, TRUE);
+
+    if (!pScreen->root || atom == None)
+        return;
+    dixChangeWindowProperty(serverClient, pScreen->root, atom, XA_CARDINAL, 32, PropModeReplace, 1, &value, TRUE);
+    if ((int) value != logged)
+        log(INFO, "X screen frame cap %u", value);
+    logged = value;
+}
+
+// xdesx: the kind of Android display the desktop is drawn on, on the root as _XDESX_TARGET_DISPLAY ("external", or
+// "builtin" for the phone's own screen). The X server has one output whichever display hosts it, so this is the only
+// place that says whether the 1.0 bar's external display is what the desktop is on: the app knows (TargetDisplay) and
+// names the output, and display-check.sh j) reads it. Written on every configure (rare, never per frame), so a server
+// reset gets it back too.
+static void lorieSetTargetDisplay(ScreenPtr pScreen, int len, const char *name) {
+    static const char atomName[] = "_XDESX_TARGET_DISPLAY";
+    static char logged[64];
+    Atom atom = MakeAtom(atomName, sizeof(atomName) - 1, TRUE);
+
+    if (!pScreen->root || atom == None || len <= 0)
+        return;
+    dixChangeWindowProperty(serverClient, pScreen->root, atom, XA_STRING, 8, PropModeReplace, len, (void *) name, TRUE);
+    if (strncmp(logged, name, sizeof(logged) - 1) != 0) {
+        snprintf(logged, sizeof(logged), "%.*s", (int) sizeof(logged) - 1, name);
+        log(INFO, "X screen display %s", logged);
+    }
+}
+
+void lorieConfigureNotify(int width, int height, int framerate, int frameCap, int dpi, size_t name_size, char* name) {
     ScreenPtr pScreen = pScreenPtr;
     RROutputPtr output = RRFirstOutput(pScreen);
-    Bool sizeChanges;
+    Bool sizeChanges, rateChanges;
     framerate = framerate ? framerate : 30;
 
     if (output && name) {
@@ -1251,11 +1525,13 @@ void lorieConfigureNotify(int width, int height, int framerate, int dpi, size_t 
         strncpy(output->name, name, name_size < 1024 ? name_size : 1024);
         output->name[1023] = '\0';
         output->nameLength = strlen(output->name);
+        lorieSetTargetDisplay(pScreen, output->nameLength, output->name);
     }
 
-    sizeChanges = output && width && height && (pScreen->width != width || pScreen->height != height || pvfb->root.framerate != framerate);
+    sizeChanges = output && width && height && (pScreen->width != width || pScreen->height != height);
+    rateChanges = output && width && height && pvfb->root.framerate != framerate;
 
-    // XDesk: the DPI XDesk worked out for this screen (DISPLAY.md §4.1), 0 from an app that does not send one. It is
+    // xdesx: the DPI xdesx worked out for this screen (DISPLAY.md §4.1), 0 from an app that does not send one. It is
     // the physical size X reports (xdpyinfo, toolkits without Xft.dpi); only sent when it changes, never per frame
     if (dpi >= 30 && dpi <= 1000 && dpi != monitorResolution) {
         log(INFO, "X screen DPI %d (was %d)", dpi, monitorResolution);
@@ -1269,20 +1545,31 @@ void lorieConfigureNotify(int width, int height, int framerate, int dpi, size_t 
         }
     }
 
-    if (sizeChanges) {
-        CARD32 mmWidth, mmHeight;
+    // xdesx: a new frame rate alone (the frame rate limit, or another screen at the same size) only changes the
+    // mode's refresh and the vblank pace. RRScreenSizeSet would replace the root pixmap for nothing.
+    if (sizeChanges || rateChanges) {
         RRModePtr mode = lorieCvt(width, height, framerate);
-        mmWidth = ((double) (mode->mode.width)) * 25.4 / monitorResolution;
-        mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;
         RROutputSetModes(output, &mode, 1, 0);
         RRCrtcNotify(RRFirstEnabledCrtc(pScreen), mode, 0, 0, RR_Rotate_0, NULL, 1, &output);
-        RRScreenSizeSet(pScreen, mode->mode.width, mode->mode.height, mmWidth, mmHeight);
+        if (sizeChanges) {
+            CARD32 mmWidth = ((double) (mode->mode.width)) * 25.4 / monitorResolution;
+            CARD32 mmHeight = ((double) (mode->mode.height)) * 25.4 / monitorResolution;
+            RRScreenSizeSet(pScreen, mode->mode.width, mode->mode.height, mmWidth, mmHeight);
+        }
 
-        log(VERBOSE, "New reported framerate is %d", framerate);
+        log(INFO, "X screen frame rate %d", framerate);
+        uint64_t oldInterval = lorieTickIntervalNs(pvfb->root.framerate);
         pvfb->root.framerate = framerate;
         pvfb->vblank_interval = 1000000 / pvfb->root.framerate;
+        // The tick grid moves with the rate: the next tick is one new interval after the last accepted one, so a
+        // drop to 30 Hz does not tick a frame early and a rise to 60 does not wait out a 30 Hz frame.
+        if (tickGrid)
+            tickGrid = tickGrid - oldInterval + lorieTickIntervalNs(pvfb->root.framerate);
         lorieVidModeUpdate(pScreen, pvfb->root.framerate);
     }
+
+    // The cap in force is the paced rate whenever a limit holds (the app sends min(display rate, limit) for both)
+    lorieSetFrameCap(pScreen, frameCap > 0 ? framerate : 0);
 }
 
 void InitOutput(ScreenInfo * screen_info, int argc, char **argv) {
@@ -1335,7 +1622,10 @@ static RRCrtcPtr loriePresentGetCrtc(WindowPtr w) {
 }
 
 static int loriePresentGetUstMsc(__unused RRCrtcPtr crtc, uint64_t *ust, uint64_t *msc) {
-    *ust = GetTimeInMicros();
+    // The pair, unchanged: the vsync time the counter counts, not the moment of this call. A client that
+    // samples the clock twice with no tick between gets the same answer, which is what its timebase assumes.
+    syncIdleMsc(GetTimeInMicros());
+    *ust = pvfb->msc_ust;
     *msc = pvfb->current_msc;
     return Success;
 }
@@ -1373,7 +1663,7 @@ static void loriePerformVblanks(void) {
     struct vblank *vblank, *tmp;
     xorg_list_for_each_entry_safe(vblank, tmp, &pvfb->vblank_queue, link) {
         if (vblank->msc <= pvfb->current_msc) {
-            present_event_notify(vblank->id, GetTimeInMicros(), pvfb->current_msc);
+            present_event_notify(vblank->id, pvfb->msc_ust, pvfb->current_msc);
             xorg_list_del(&vblank->link);
             free (vblank);
             __atomic_sub_fetch(&pvfb->vblank_pending, 1, __ATOMIC_RELEASE);
@@ -1558,15 +1848,19 @@ Bool loriePresentFlip(__unused RRCrtcPtr crtc, __unused uint64_t event_id, __unu
     return TRUE;
 }
 
-void loriePresentAfterFlip(__unused RRCrtcPtr crtc, uint64_t event_id, uint64_t ust, uint64_t target_msc, __unused PixmapPtr pixmap) {
+void loriePresentAfterFlip(__unused RRCrtcPtr crtc, uint64_t event_id, __unused uint64_t ust, uint64_t target_msc, __unused PixmapPtr pixmap) {
     // X server was patched to call this function right after finishing all present_flip shenanigans
     // Since we do not invoke DRM API or anything similar we do not need to implement this as callback
     // For some reason calling present_event_notify in BlockHandler or as QueueWorkProc/eventfd callback
     // adds some delay which may be easily avoided this way.
     static BoxRec box = { 0, 0, 1, 1 }; // lorieRedraw only checks if it is empty or not.
     RegionReset(DamageRegion(pvfb->damage), &box);
-    pvfb->current_msc = min(pvfb->current_msc + 1, target_msc);
-    present_event_notify(event_id, ust, pvfb->current_msc);
+    syncIdleMsc(GetTimeInMicros());
+    if (pvfb->current_msc < target_msc) {
+        pvfb->current_msc++;
+        pvfb->msc_ust += pvfb->vblank_interval;
+    }
+    present_event_notify(event_id, pvfb->msc_ust, pvfb->current_msc);
 }
 
 void loriePresentUnflip(__unused ScreenPtr screen, uint64_t event_id) {
@@ -1847,55 +2141,60 @@ static int lorieGetModifiers(__unused ScreenPtr screen, uint32_t format, uint32_
     return TRUE;
 }
 
-// XDesk: DRI3 export, a pixmap's dma-buf for a client (GLX_EXT_texture_from_pixmap in a compositor). On unless
-// TERMUX_X11_DRI3_EXPORT=0; a client that gets no buffer falls back to its own copy path.
-Bool lorieDri3ExportEnabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *e = getenv("TERMUX_X11_DRI3_EXPORT");
-        enabled = !(e && !strcmp(e, "0"));
-    }
-    return enabled;
-}
-
-typedef int (*LorieFdsFromPixmapFn)(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets,
-                                    uint64_t *modifier);
-
-/**
- * The export of the current drawing mode, NULL when it has none (or export is switched off). This is the seam
- * for another mode: EXA's pixmaps live in LoriePixmapPriv's LorieBuffer, so an EXA export would move the
- * pixmap into an AHardwareBuffer-backed LorieBuffer and hand its dma-buf out with LorieBuffer_exportDmaBuf, as
- * glamor does; it plugs in here as a second branch, and nothing else in the request path changes.
- */
-static LorieFdsFromPixmapFn lorieExportBackend(void) {
-    if (!lorieDri3ExportEnabled())
-        return NULL;
-    if (todGlamorAttivo())
-        return todGlamorFdsFromPixmap;
-    return NULL;
-}
-
-// DRI3 fds_from_pixmap (BufferFromPixmap, BuffersFromPixmap): returns the number of fds, 0 to refuse.
-static int lorieFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets, uint64_t *modifier) {
-    LorieFdsFromPixmapFn exportPixmap = lorieExportBackend();
-    uint32_t fourcc;
-
-    if (!exportPixmap) {
-        log(WARN, "DRI3: export is off or not available in this drawing mode");
+// DRI3 BuffersFromPixmap (1.2), and through it BufferFromPixmap (1.0): a client that draws into its pixmap on the
+// GPU asks the server for the buffer behind it and imports that file descriptor itself, instead of the server handing
+// it pixels. Mesa's GLX is the first client of this: without it glXBindTexImageEXT on a pixmap the client created
+// from its own dma-buf (a decoded video frame, a camera frame) draws nothing, which is why a client-side shim used to
+// upload those frames through the CPU in Chrome only. Only a pixmap imported from a client's file descriptor can be
+// named this way: it is the buffer the client handed over, and the pixmap's LorieBuffer holds the reference.
+static int lorieFdsFromPixmap(__unused ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides,
+                              uint32_t *offsets, uint64_t *modifier) {
+    LoriePixmapPriv *priv = exaGetPixmapDriverPrivate(pixmap);
+    if (!priv || !priv->imported)
         return 0;
-    }
-    if (!lorieDri3ExportFormat(pixmap->drawable.depth, pixmap->drawable.bitsPerPixel, &fourcc)) {
-        log(WARN, "DRI3: can not export a pixmap of depth %d, %d bpp", pixmap->drawable.depth, pixmap->drawable.bitsPerPixel);
+
+    int fd = LorieBuffer_dupFileDescriptor(priv->buffer, &strides[0], &offsets[0]);
+    if (fd < 0)
         return 0;
-    }
-    return exportPixmap(screen, pixmap, fds, strides, offsets, modifier);
+
+    fds[0] = fd;
+    // Imported as a raw fd: no modifier came with it, and the mapping is row-major (see loriePixmapFromFds).
+    *modifier = DRM_FORMAT_MOD_INVALID;
+    return 1;
 }
 
-// XDesk: no per-drawable modifiers. A compositor binding a window pixmap (BufferFromPixmap) never asks for them;
-// advertising LINEAR here makes the client's Mesa allocate its own window buffers as LINEAR dma-bufs instead of
-// XDesk's AHardwareBuffer path, and GL clients drawing that way (plasmashell) get killed.
+// DRI3 Open: the GPU node a client is to render on. Without it dri3_screen.c answers every DRI3Open with BadMatch
+// (lorieDri3Info had no .open), and then Mesa has no device for an X display at all: EGL says "Could not get DRI3
+// device", GLX "does not appear to be DRI3 capable", and the client draws with llvmpipe; Chrome's GBMSupportX11 cannot
+// create a native pixmap either, so its GPU process ends with "Could not find SharedImageBackingFactory" and is
+// restarted, over and over. The X server runs inside the app, so it can open the phone's GPU node by name - the only
+// device a phone has - and xdesk-libdrm (linux/hwvideo/libdrm-compat.c) makes it look like a render node to whoever
+// gets the descriptor: Mesa's loader names it "kgsl" and finds kgsl_dri.so (freedreno over KGSL) or zink_dri.so (Zink
+// over Turnip), never llvmpipe. A fresh open per request, so that a client has its own file description and nothing of
+// the server's; both drawing paths (EXA, and glamor's import) take the same node, and nothing here draws on it.
+static int lorieDri3Open(__unused ScreenPtr screen, __unused RRProviderPtr provider, int *fd) {
+    // A Linux PC has a DRM node and nothing else; a phone has no /dev/dri at all, only the character device its GPU
+    // driver is opened by. Mali is not a KGSL phone: it answered "mali" (see libdrm-compat.c) and its own DRI driver.
+    static const char *const nodes[] = {"/dev/dri/renderD128", "/dev/kgsl-3d0", "/dev/mali0"};
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); i++) {
+        int node = open(nodes[i], O_RDWR | O_CLOEXEC);
+        if (node < 0)
+            continue;
+        static Bool announced = FALSE;
+        if (!announced) {
+            logBoth(INFO, "DRI3: clients get %s as their GPU node", nodes[i]);
+            announced = TRUE;
+        }
+        *fd = node;
+        return Success;
+    }
+    logBoth(WARN, "DRI3: no GPU node could be opened for a client");
+    return BadMatch;
+}
+
 static dri3_screen_info_rec lorieDri3Info = {
         .version = 2,
+        .open = lorieDri3Open,
         .fds_from_pixmap = lorieFdsFromPixmap,
         .pixmap_from_fds = loriePixmapFromFds,
         .get_formats = lorieGetFormats,

@@ -26,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -80,8 +79,8 @@ struct audiod {
     struct spa_hook sink_listener, source_listener;
     int connected;                     /* the pipewire connection has been up once */
 
-    int listen_fd, mic_listen_fd, wake_fd;
-    struct spa_source *listen_src, *mic_listen_src, *mic_src, *wake_src, *timer_src, *kick_src;
+    int listen_fd, mic_listen_fd;
+    struct spa_source *listen_src, *mic_listen_src, *mic_src, *timer_src, *kick_src;
     int app_fd, mic_fd;
     struct spa_source *app_src;
     int app_pollout;                   /* SPA_IO_OUT is only registered while a write came back EAGAIN */
@@ -213,7 +212,7 @@ static void publish_latency(struct audiod *a)
             SPA_PROP_latencyOffsetNsec, SPA_POD_Long(ns)),
         spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamProcessLatency, SPA_PARAM_ProcessLatency,
             SPA_PARAM_PROCESS_LATENCY_quantum, SPA_POD_Float(0.0f),
-            SPA_PARAM_PROCESS_LATENCY_rate, SPA_POD_Int((int32_t)(a->latency_us * RATE / 1000000)),
+            SPA_PARAM_PROCESS_LATENCY_rate, SPA_POD_Int(0), /* additive with ns below */
             SPA_PARAM_PROCESS_LATENCY_ns, SPA_POD_Long(ns)),
     };
     int r1 = pw_stream_update_params(a->sink, params, 2);
@@ -256,14 +255,14 @@ static void on_sink_process(void *userdata)
             if (first < bytes) memset(a->out.data, 0, bytes - first);
         }
         a->out.wr += bytes;
-        uint64_t one = 1;
-        ssize_t r = write(a->wake_fd, &one, sizeof one);
-        (void)r;
     } else if (a->app_fd >= 0) {
         static int dropped;
         if ((dropped++ & 63) == 0) fprintf(stderr, "xdesk-audiod: ring full, dropped a period\n");
     }
     pw_stream_queue_buffer(a->sink, b);
+    /* The sink runs on the main loop (no RT_PROCESS). Deliver the period immediately
+     * instead of scheduling another loop turn through an eventfd. */
+    pump(a);
 }
 
 static void on_source_process(void *userdata)
@@ -639,15 +638,6 @@ static void on_tick(void *userdata, uint64_t expirations)
 
 /* ---- events --------------------------------------------------------------------------------------------- */
 
-static void on_wake(void *userdata, int fd, uint32_t mask)
-{
-    struct audiod *a = userdata;
-    (void)mask;
-    uint64_t v;
-    while (read(fd, &v, sizeof v) == sizeof v) { }
-    pump(a);
-}
-
 /* The demand clock, 100 times a second: hand over what the graph made, and notice a trigger that never became a
  * cycle (the node was reconfigured, the app connected before the graph was running). Without it one lost trigger
  * would stop the sound for good. */
@@ -693,7 +683,7 @@ int main(int argc, char *argv[])
 {
     struct audiod a;
     memset(&a, 0, sizeof a);
-    a.app_fd = a.mic_fd = a.wake_fd = -1;
+    a.app_fd = a.mic_fd = -1;
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-v")) a.trace = 1;
 
     // XDesk supplies playback only. Use its private runtime directory and expose no recording node.
@@ -731,8 +721,6 @@ int main(int argc, char *argv[])
     a.listen_src = pw_loop_add_io(l, a.listen_fd, SPA_IO_IN, false, on_app_accept, &a);
     if (!playback) a.mic_listen_src = pw_loop_add_io(l, a.mic_listen_fd, SPA_IO_IN, false, on_mic_accept, &a);
 
-    a.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    a.wake_src = pw_loop_add_io(l, a.wake_fd, SPA_IO_IN, false, on_wake, &a);
 
     struct timespec interval = { .tv_sec = 0, .tv_nsec = 250 * SPA_NSEC_PER_MSEC };
     a.timer_src = pw_loop_add_timer(l, on_tick, &a);
@@ -750,7 +738,6 @@ int main(int argc, char *argv[])
     mic_close(&a);
     close(a.listen_fd);
     if (!playback) close(a.mic_listen_fd);
-    close(a.wake_fd);
     unlink(socket_path);
     if (!playback) unlink(MIC_SOCK);
     pw_context_destroy(a.context);

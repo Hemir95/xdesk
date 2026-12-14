@@ -36,6 +36,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <linux/futex.h>
 #include <unistd.h>
 #include "list.h"
@@ -147,6 +148,121 @@ static const char vertexShaderSrc[] =
 
 static const char fragmentShaderSrc[] = FRAGMENT_SHADER();
 static const char fragmentShaderBgraSrc[] = FRAGMENT_SHADER(".bgra");
+
+/*
+ * The root's upscalers below render 100 (XdesxPanelState.filter). texSize: the texture's size in texels (a stride-wide
+ * CPU buffer counts its stride); bounds: the centres of its first and last valid texels, in texture units, so no tap
+ * reads the stride's padding or wraps. T(p) reads the texel whose centre is p (in texels).
+ */
+#define UPSCALE_HEADER(swizzle) \
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n" \
+    "varying vec2 outTexCoords;\n" \
+    "uniform sampler2D texture;\n" \
+    "uniform vec2 texSize;\n" \
+    "uniform vec4 bounds;\n" \
+    "vec3 T(vec2 p) { return texture2D(texture, clamp(p / texSize, bounds.xy, bounds.zw))" swizzle ".rgb; }\n"
+
+/* Catmull-Rom bicubic in 9 bilinear taps (the weights of the middle two texels folded into one linear tap). */
+#define SHARP_SHADER(swizzle) UPSCALE_HEADER(swizzle) \
+    "void main(void) {\n" \
+    "   vec2 p = outTexCoords * texSize;\n" \
+    "   vec2 t1 = floor(p - 0.5) + 0.5;\n" \
+    "   vec2 f = p - t1;\n" \
+    "   vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n" \
+    "   vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n" \
+    "   vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n" \
+    "   vec2 w3 = f * f * (-0.5 + 0.5 * f);\n" \
+    "   vec2 w12 = w1 + w2;\n" \
+    "   vec2 t0 = t1 - 1.0, t3 = t1 + 2.0, t12 = t1 + w2 / w12;\n" \
+    "   vec3 c = (T(vec2(t0.x, t0.y)) * w0.x + T(vec2(t12.x, t0.y)) * w12.x + T(vec2(t3.x, t0.y)) * w3.x) * w0.y\n" \
+    "          + (T(vec2(t0.x, t12.y)) * w0.x + T(vec2(t12.x, t12.y)) * w12.x + T(vec2(t3.x, t12.y)) * w3.x) * w12.y\n" \
+    "          + (T(vec2(t0.x, t3.y)) * w0.x + T(vec2(t12.x, t3.y)) * w12.x + T(vec2(t3.x, t3.y)) * w3.x) * w3.y;\n" \
+    "   gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n" \
+    "}\n"
+
+/*
+ * AMD FidelityFX Super Resolution 1.0, its upscaler EASU (edge-adaptive spatial upsampling), one pass, as AMD's
+ * FsrEasuF with 12 taps. Copyright (c) 2021 Advanced Micro Devices, Inc. MIT licence: permission is granted free of
+ * charge to deal in the Software without restriction, provided this notice is kept. RCAS (the sharpening pass) is not
+ * used: EASU alone keeps text edges sharp at 1.5x and 2x.
+ */
+#define FSR_SHADER(swizzle) UPSCALE_HEADER(swizzle) \
+    "float L(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n" \
+    "void setF(inout vec2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE) {\n" \
+    "   float dc = lD - lC, cb = lC - lB;\n" \
+    "   float lenX = max(abs(dc), abs(cb));\n" \
+    "   lenX = lenX > 0.0 ? 1.0 / lenX : 0.0;\n" \
+    "   float dirX = lD - lB;\n" \
+    "   dir.x += dirX * w;\n" \
+    "   lenX = clamp(abs(dirX) * lenX, 0.0, 1.0); lenX *= lenX; len += lenX * w;\n" \
+    "   float ec = lE - lC, ca = lC - lA;\n" \
+    "   float lenY = max(abs(ec), abs(ca));\n" \
+    "   lenY = lenY > 0.0 ? 1.0 / lenY : 0.0;\n" \
+    "   float dirY = lE - lA;\n" \
+    "   dir.y += dirY * w;\n" \
+    "   lenY = clamp(abs(dirY) * lenY, 0.0, 1.0); lenY *= lenY; len += lenY * w;\n" \
+    "}\n" \
+    "void tap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c) {\n" \
+    "   vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len2;\n" \
+    "   float d2 = min(dot(v, v), clp);\n" \
+    "   float wB = 0.4 * d2 - 1.0, wA = lob * d2 - 1.0;\n" \
+    "   wB *= wB; wA *= wA;\n" \
+    "   wB = 1.5625 * wB - 0.5625;\n" \
+    "   float w = wB * wA;\n" \
+    "   aC += c * w; aW += w;\n" \
+    "}\n" \
+    "void main(void) {\n" \
+    "   vec2 pp = outTexCoords * texSize - 0.5;\n" \
+    "   vec2 fp = floor(pp);\n" \
+    "   pp -= fp;\n" \
+    "   vec2 q = fp + 0.5;\n" \
+    /*     b c        texels around the pixel: f is the one up and left of it                                      */ \
+    /*   e f g h                                                                                                    */ \
+    /*   i j k l                                                                                                    */ \
+    /*     n o                                                                                                      */ \
+    "   vec3 b = T(q + vec2(0.0, -1.0)), c = T(q + vec2(1.0, -1.0));\n" \
+    "   vec3 e = T(q + vec2(-1.0, 0.0)), f = T(q), g = T(q + vec2(1.0, 0.0)), h = T(q + vec2(2.0, 0.0));\n" \
+    "   vec3 i = T(q + vec2(-1.0, 1.0)), j = T(q + vec2(0.0, 1.0)), k = T(q + vec2(1.0, 1.0)), l = T(q + vec2(2.0, 1.0));\n" \
+    "   vec3 n = T(q + vec2(0.0, 2.0)), o = T(q + vec2(1.0, 2.0));\n" \
+    "   float bL = L(b), cL = L(c), eL = L(e), fL = L(f), gL = L(g), hL = L(h);\n" \
+    "   float iL = L(i), jL = L(j), kL = L(k), lL = L(l), nL = L(n), oL = L(o);\n" \
+    "   vec2 dir = vec2(0.0); float len = 0.0;\n" \
+    "   setF(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n" \
+    "   setF(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);\n" \
+    "   setF(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);\n" \
+    "   setF(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);\n" \
+    "   vec2 dir2 = dir * dir;\n" \
+    "   float dirR = dir2.x + dir2.y;\n" \
+    "   bool zro = dirR < 1.0 / 32768.0;\n" \
+    "   dirR = zro ? 1.0 : inversesqrt(dirR);\n" \
+    "   dir.x = zro ? 1.0 : dir.x;\n" \
+    "   dir *= dirR;\n" \
+    "   len = len * 0.5; len *= len;\n" \
+    "   float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n" \
+    "   vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n" \
+    "   float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;\n" \
+    "   float clp = 1.0 / lob;\n" \
+    "   vec3 mn = min(min(f, g), min(j, k)), mx = max(max(f, g), max(j, k));\n" \
+    "   vec3 aC = vec3(0.0); float aW = 0.0;\n" \
+    "   tap(aC, aW, vec2(0.0, -1.0) - pp, dir, len2, lob, clp, b);\n" \
+    "   tap(aC, aW, vec2(1.0, -1.0) - pp, dir, len2, lob, clp, c);\n" \
+    "   tap(aC, aW, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, i);\n" \
+    "   tap(aC, aW, vec2(0.0, 1.0) - pp, dir, len2, lob, clp, j);\n" \
+    "   tap(aC, aW, vec2(0.0, 0.0) - pp, dir, len2, lob, clp, f);\n" \
+    "   tap(aC, aW, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);\n" \
+    "   tap(aC, aW, vec2(1.0, 1.0) - pp, dir, len2, lob, clp, k);\n" \
+    "   tap(aC, aW, vec2(2.0, 1.0) - pp, dir, len2, lob, clp, l);\n" \
+    "   tap(aC, aW, vec2(2.0, 0.0) - pp, dir, len2, lob, clp, h);\n" \
+    "   tap(aC, aW, vec2(1.0, 0.0) - pp, dir, len2, lob, clp, g);\n" \
+    "   tap(aC, aW, vec2(1.0, 2.0) - pp, dir, len2, lob, clp, o);\n" \
+    "   tap(aC, aW, vec2(0.0, 2.0) - pp, dir, len2, lob, clp, n);\n" \
+    "   gl_FragColor = vec4(min(mx, max(mn, aC / aW)), 1.0);\n" \
+    "}\n"
+
+static const char sharpShaderSrc[] = SHARP_SHADER("");
+static const char sharpShaderBgraSrc[] = SHARP_SHADER(".bgra");
+static const char fsrShaderSrc[] = FSR_SHADER("");
+static const char fsrShaderBgraSrc[] = FSR_SHADER(".bgra");
 
 // Notifies activity.cpp's end of the GUI<->X server socket immediately when a GPU copy batch
 // finishes, instead of it waiting for the next vblank-tick poll. The fd is read under the event
@@ -327,6 +443,16 @@ void* Renderer::run() {
     gv_pos = (GLuint) glGetAttribLocation(g_texture_program, "position");
     gv_coords = (GLuint) glGetAttribLocation(g_texture_program, "texCoords");
 
+    // The upscalers: one that does not build leaves 0, and the root is drawn with the plain program instead
+    g_upscale_program[0][0] = createProgram(vertexShaderSrc, sharpShaderSrc);
+    g_upscale_program[0][1] = createProgram(vertexShaderSrc, sharpShaderBgraSrc);
+    g_upscale_program[1][0] = createProgram(vertexShaderSrc, fsrShaderSrc);
+    g_upscale_program[1][1] = createProgram(vertexShaderSrc, fsrShaderBgraSrc);
+    for (int m = 0; m < 2; m++)
+        for (int o = 0; o < 2; o++)
+            if (!g_upscale_program[m][o])
+                log("Xlorie: GLESv2: upscaler %d/%d did not build, plain scaling instead.\n", m + 1, o);
+
     gv_pos_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "position");
     gv_coords_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "texCoords");
 
@@ -393,7 +519,9 @@ int Renderer::getWakeupCondFd() const {
 }
 
 void Renderer::setFiltering(jint f) {
-    filtering = f;
+    // 1 and 2: the upscalers, which sample linearly; else a GL filter
+    upscale = f == 1 || f == 2 ? f : 0;
+    filtering = upscale ? GL_LINEAR : f;
 }
 
 static const int relockProbeSize = 64;
@@ -764,13 +892,33 @@ void Renderer::removeAllBuffers() {
     pthread_spin_unlock(&bufferLock);
 }
 
-void Renderer::setWindow(JNIEnv *env, jobject jsfc) {
+// The buffer transform for a surface whose transform hint is `hint`: its inverse, as HWUI and the Vulkan loader set it.
+// debug.xdesk.prerotate=0 draws upright and leaves the turn to the compositor, =hint uses the hint itself.
+static int bufferTransformFor(int hint) {
+    if (hint != ANATIVEWINDOW_TRANSFORM_ROTATE_90 && hint != ANATIVEWINDOW_TRANSFORM_ROTATE_180 &&
+        hint != ANATIVEWINDOW_TRANSFORM_ROTATE_270)
+        return 0;
+    // Off by default: Adreno's EGL already pre-rotates to the hint by itself (Xiaomi 15 Ultra: the layer is DEVICE,
+    // buffer 1440x3020, picture upright; turning it here as well left the landscape desktop black). "on"/"hint" keep
+    // the manual turn for drivers that do not.
+    char prop[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.xdesk.prerotate", prop);
+    if (strcmp(prop, "on") && strcmp(prop, "hint"))
+        return 0;
+    if (!strcmp(prop, "hint") || hint == ANATIVEWINDOW_TRANSFORM_ROTATE_180)
+        return hint;
+    return hint ^ ANATIVEWINDOW_TRANSFORM_ROTATE_180; // 90 <-> 270
+}
+
+void Renderer::setWindow(JNIEnv *env, jobject jsfc, int transformHint) {
     ANativeWindow* newWin = jsfc ? ANativeWindow_fromSurface(env, jsfc) : nullptr;
+    int newTransform = newWin ? bufferTransformFor(transformHint) : 0;
     if (newWin)
         ANativeWindow_acquire(newWin);
 
     pthread_mutex_lock(&stateLock);
     if (newWin && pendingWin == newWin) {
+        pendingTransform = newTransform;
         ANativeWindow_release(newWin);
         pthread_mutex_unlock(&stateLock);
         return;
@@ -780,6 +928,7 @@ void Renderer::setWindow(JNIEnv *env, jobject jsfc) {
         ANativeWindow_release(pendingWin);
 
     pendingWin = newWin;
+    pendingTransform = newTransform;
     expectedW = expectedH = 0;
     windowChanged = TRUE;
 
@@ -865,22 +1014,43 @@ void Renderer::refreshContext() {
         releaseWinAndSurface(&pendingWin, nullptr);
     }
 
-    win = pendingWin;
+    win = pendingWin ? pendingWin : defaultWin;
+    transform = win != defaultWin ? pendingTransform : 0;
     pendingWin = nullptr;
     windowChanged = FALSE;
 
-    if (!win) {
-        win = defaultWin;
+    if (win != defaultWin) {
+        // Undo what an earlier turn left on this window (the phone's surface survives rotations), then give a
+        // quarter turn the buffer size the compositor turns back into the surface's size.
+        ANativeWindow_setBuffersGeometry(win, 0, 0, 0);
+        if (transform & ANATIVEWINDOW_TRANSFORM_ROTATE_90)
+            ANativeWindow_setBuffersGeometry(win, ANativeWindow_getHeight(win), ANativeWindow_getWidth(win), 0);
+        ANativeWindow_setBuffersTransform(win, transform);
+        log("Xlorie: buffer transform %d, buffers %dx%d\n", transform, ANativeWindow_getWidth(win), ANativeWindow_getHeight(win));
+
+        // The phone's surface can still be the output of the virtual display it just stopped being: SurfaceFlinger
+        // lets go of it in its next transaction. Until then connecting fails.
+        // Seen taking 230 ms when an Android app leaves full screen (the display's density changes in the same
+        // moment); giving up left the phone on the app's last picture for good.
+        // ponytail: blocks the renderer up to 1 s on that switch; a timed retry in the loop if it shows
+        for (int attempt = 0; (sfc = eglCreateWindowSurface(egl_display, cfg, win, nullptr)) == EGL_NO_SURFACE && attempt < 100; attempt++)
+            usleep(10000);
+        if (sfc == EGL_NO_SURFACE) {
+            printEglError("eglCreateWindowSurface failed", __LINE__);
+            sfc = defaultSfc;
+            releaseWinAndSurface(&win, nullptr);
+            win = defaultWin; // as a missing surface: no drawing until the next setWindow
+            transform = 0;
+        }
+    }
+
+    if (win == defaultWin) {
         eglMakeCurrent(egl_display, defaultSfc, defaultSfc, ctx);
         if (state)
             state->surfaceAvailable = false;
         notifyGpuCopyDone(); // Wake up any GPU copy stuck waiting on a surface we no longer have.
         return;
     }
-
-    sfc = eglCreateWindowSurface(egl_display, cfg, win, nullptr);
-    if (sfc == EGL_NO_SURFACE)
-        return vprintEglError("eglCreateWindowSurface failed", __LINE__);
 
     if (eglMakeCurrent(egl_display, sfc, sfc, ctx) != EGL_TRUE) {
         if (state)
@@ -1178,8 +1348,11 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     if (!lorieClaimFrame(&state->waitForNextFrame))
         return;
 
-    int surfaceH = ANativeWindow_getHeight(win);
-    int surfaceW = ANativeWindow_getWidth(win);
+    // Everything below is laid out on the surface as the user sees it; only the GL calls go to the turned buffer.
+    int bufferW = ANativeWindow_getWidth(win), bufferH = ANativeWindow_getHeight(win);
+    bool quarterTurn = transform & ANATIVEWINDOW_TRANSFORM_ROTATE_90;
+    int surfaceW = quarterTurn ? bufferH : bufferW;
+    int surfaceH = quarterTurn ? bufferW : bufferH;
     int renderViewportX = viewportX, renderViewportY = viewportY, renderViewportW = viewportW, renderViewportH = viewportH;
     float destinationScaleX = 1.f, destinationScaleY = 1.f;
     if (zoomPercent > 100 && viewportW > 0 && viewportH > 0) {
@@ -1255,10 +1428,19 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     float sourceLeft = panSourceLeft, sourceTop = panSourceTop;
 
     glDisable(GL_SCISSOR_TEST);
-    glViewport(0, 0, surfaceW, surfaceH);
+    glViewport(0, 0, bufferW, bufferH);
     glClearColor(0.f, 0.f, 0.f, 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
-    glViewport(renderViewportX, surfaceH - renderViewportY - renderViewportH, renderViewportW, renderViewportH);
+    {
+        // GL's origin is the bottom left. The buffer holds the surface turned back by `transform`.
+        int x = renderViewportX, y = surfaceH - renderViewportY - renderViewportH, w = renderViewportW, h = renderViewportH;
+        switch (transform) {
+            case ANATIVEWINDOW_TRANSFORM_ROTATE_90:  glViewport(surfaceH - y - h, x, h, w); break;
+            case ANATIVEWINDOW_TRANSFORM_ROTATE_180: glViewport(surfaceW - x - w, surfaceH - y - h, w, h); break;
+            case ANATIVEWINDOW_TRANSFORM_ROTATE_270: glViewport(y, surfaceW - x - w, h, w); break;
+            default: glViewport(x, y, w, h);
+        }
+    }
 
     reportViewport(renderViewportX, renderViewportY, renderViewportW, renderViewportH,
                    sourceLeft, sourceTop, logicalSourceWidth, logicalSourceHeight);
@@ -1268,6 +1450,23 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     prefetchGpuCopyBuffers();
     // We should signal X server to not use root window while we actively copy it
     lockServerState(state, connFd());
+    // glamor publishes into two vetrine and switches rootWindowTextureID under this lock; the one looked up above,
+    // before it, may already be the one the X server writes again. Take the one named now.
+    if (state->rootWindowTextureID != desc->id) {
+        pthread_spin_lock(&bufferLock);
+        LorieBuffer *shown = LorieBufferList_findById(&buffers, state->rootWindowTextureID);
+        pthread_spin_unlock(&bufferLock);
+        const LorieBuffer_Desc *shownDesc = shown ? LorieBuffer_description(shown) : nullptr;
+        if (!shownDesc || shownDesc->width != desc->width || shownDesc->height != desc->height) {
+            // Not attached yet, or a new size: drawRequested stays set, the next refresh sorts it out
+            lorie_mutex_unlock(&state->lock, &state->lockingPid);
+            *waitingForBuffers = !shown;
+            applyPendingGpuCopies();
+            return;
+        }
+        buffer = shown;
+        desc = shownDesc;
+    }
     if (state->rendererRelock)
         syncRootForGpu(buffer);
     // Share this draw's flush+fence below instead of a separate round trip per frame.
@@ -1278,11 +1477,27 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
     LorieBuffer_bindTexture(buffer);
     if (desc->type == LORIEBUFFER_FD)
         xfactor = (float) desc->width/(float) desc->stride;
-    drawRegion(0, -1.f, -1.f, 1.f, 1.f,
-               sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height,
-               (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
-               (sourceTop + sourceHeight) / (float) desc->height,
-               LorieBuffer_isRgba(buffer));
+    ndcTransform = transform; // after the GPU copies above, which draw into pixmaps
+    {
+        // Scaled (render below 100, a kept fullscreen size): the user's upscaler; 1:1 plainly, which it would only blur
+        GLuint program = 0;
+        int mode = upscale;
+        bool scaled = fabsf(sourceWidth - (float) renderViewportW) > 0.5f || fabsf(sourceHeight - (float) renderViewportH) > 0.5f;
+        if (mode && scaled)
+            program = g_upscale_program[mode - 1][LorieBuffer_isRgba(buffer) ? 1 : 0];
+        if (program) {
+            float texW = (float) (desc->type == LORIEBUFFER_FD ? desc->stride : desc->width), texH = (float) desc->height;
+            glUseProgram(program);
+            glUniform2f(glGetUniformLocation(program, "texSize"), texW, texH);
+            glUniform4f(glGetUniformLocation(program, "bounds"), 0.5f / texW, 0.5f / texH,
+                        ((float) desc->width - 0.5f) / texW, ((float) desc->height - 0.5f) / texH);
+        }
+        drawRegion(0, -1.f, -1.f, 1.f, 1.f,
+                   sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height,
+                   (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
+                   (sourceTop + sourceHeight) / (float) desc->height,
+                   LorieBuffer_isRgba(buffer), program);
+    }
     fence = eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);
     glFlush();
 
@@ -1297,6 +1512,7 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
 
     state->cursor.moved = FALSE;
     drawCursor(sourceWidth, sourceHeight, sourceLeft, sourceTop, cursorX, cursorY);
+    ndcTransform = 0;
     glFlush();
 
     // Wait until root window drawing is finished before giving control back to X server
@@ -1459,6 +1675,11 @@ void Renderer::threadLoop() {
 
     glDeleteProgram(g_texture_program);
     glDeleteProgram(g_texture_program_bgra);
+    for (int m = 0; m < 2; m++)
+        for (int o = 0; o < 2; o++) {
+            glDeleteProgram(g_upscale_program[m][o]);
+            g_upscale_program[m][o] = 0;
+        }
     glDeleteTextures(1, &cursor.id);
     if (gpuCopyFbo)
         glDeleteFramebuffers(1, &gpuCopyFbo);
@@ -1533,7 +1754,8 @@ static GLuint createProgram(const char* p_vertex_source, const char* p_fragment_
     return 0;
 }
 
-void Renderer::drawRegion(GLuint id, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint8_t flip) {
+void Renderer::drawRegion(GLuint id, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint8_t flip,
+                          GLuint program) {
     float coords[16] = {
         x0, -y0, u0, v0,
         x1, -y0, u1, v0,
@@ -1541,10 +1763,24 @@ void Renderer::drawRegion(GLuint id, float x0, float y0, float x1, float y1, flo
         x1, -y1, u1, v1,
     };
 
+    // Turned back by the buffer transform, which the compositor applies again: same turn as glViewport's above
+    for (int i = 0; ndcTransform && i < 16; i += 4) {
+        float x = coords[i], y = coords[i + 1];
+        switch (ndcTransform) {
+            case ANATIVEWINDOW_TRANSFORM_ROTATE_90:  coords[i] = -y; coords[i + 1] = x;  break;
+            case ANATIVEWINDOW_TRANSFORM_ROTATE_180: coords[i] = -x; coords[i + 1] = -y; break;
+            case ANATIVEWINDOW_TRANSFORM_ROTATE_270: coords[i] = y;  coords[i + 1] = -x; break;
+        }
+    }
+
     GLuint p = flip ? gv_pos_bgra : gv_pos, c = flip ? gv_coords_bgra : gv_coords;
+    if (program) {
+        p = (GLuint) glGetAttribLocation(program, "position");
+        c = (GLuint) glGetAttribLocation(program, "texCoords");
+    }
 
     glActiveTexture(GL_TEXTURE0);
-    glUseProgram(flip ? g_texture_program_bgra : g_texture_program);
+    glUseProgram(program ? program : flip ? g_texture_program_bgra : g_texture_program);
     if (id)
         glBindTexture(GL_TEXTURE_2D, id);
 

@@ -140,9 +140,19 @@ final class BuiltinLinuxPage {
         LinearLayout gfx = s.section(content, c.getString(R.string.xd_bl_graphics));
         s.switchRow(gfx, c.getString(R.string.xd_bl_gpu), c.getString(R.string.xd_bl_gpu_note), bl.gpu(), v -> {
             bl.setGpu(v);
+            content.post(this::fill);
             if (bl.state() == BuiltinLinux.State.RUNNING)
                 android.widget.Toast.makeText(c, R.string.xd_bl_gpu_restart, android.widget.Toast.LENGTH_LONG).show();
         });
+
+        if (bl.canProbeVendorDriver()) {
+            s.switchRow(gfx, c.getString(R.string.xd_bl_vendor), c.getString(R.string.xd_bl_vendor_note),
+                    bl.vendorRequested(), enabled -> {
+                        bl.requestVendor(enabled);
+                        if (bl.state() == BuiltinLinux.State.RUNNING)
+                            android.widget.Toast.makeText(c, R.string.xd_bl_gpu_restart, android.widget.Toast.LENGTH_LONG).show();
+                    });
+        }
 
         DeviceSettings.phoneImeSection(c, content, Devices.LINUX + Devices.BUILTIN);
 

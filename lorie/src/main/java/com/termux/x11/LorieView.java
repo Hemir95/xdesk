@@ -4,7 +4,10 @@ import android.annotation.SuppressLint;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Point;
@@ -13,6 +16,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.ColorDrawable;
 import android.opengl.GLES20;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -43,6 +47,9 @@ import androidx.core.math.MathUtils;
 import com.termux.x11.input.InputStub;
 import com.termux.x11.utils.SamsungDexUtils;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Set;
 import java.util.regex.PatternSyntaxException;
 
@@ -299,7 +306,8 @@ public class LorieView extends SurfaceView implements InputStub {
         @Override public void surfaceCreated(@NonNull SurfaceHolder holder) {}
 
         @Override public void surfaceChanged(@NonNull SurfaceHolder holder, int f, int width, int height) {
-            LorieView.this.surfaceChanged(mNativeContext, holder.getSurface());
+            voteRate();
+            LorieView.this.surfaceChanged(mNativeContext, holder.getSurface(), 0);
             width = getMeasuredWidth();
             height = getMeasuredHeight();
 
@@ -308,9 +316,33 @@ public class LorieView extends SurfaceView implements InputStub {
         }
 
         @Override public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
-            LorieView.this.surfaceChanged(mNativeContext, null);
+            LorieView.this.surfaceChanged(mNativeContext, null, 0);
         }
     };
+
+    /** Ask for the display's fastest refresh rate at its resolution, or the desktop's frame rate limit when the
+     *  desktop on desktopDisplay is capped (desktopRate): a 60 limit lets a 120 Hz panel drop to 60 Hz. Without a vote
+     *  MIUI keeps an app at 60 Hz on a 120 Hz phone. SurfaceFlinger counts the vote only while the layer posts frames,
+     *  so an idle desktop does not hold the panel at 120 Hz. Seamless changes only: a full mode set would blank the
+     *  screen. */
+    public static void preferDesktopRate(Surface surface, Display display, int desktopDisplay) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S
+            || surface == null || !surface.isValid() || display == null) return;
+        try {
+            surface.setFrameRate(desktopRate(display, desktopDisplay), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (RuntimeException e) {
+            Log.w("LorieView", "no refresh rate vote", e);
+        }
+    }
+
+    /** The fastest rate the display reaches seamlessly at its resolution: what preferDesktopRate asks for without a limit. */
+    public static float fastestRate(Display display) {
+        Display.Mode now = display.getMode();
+        float fastest = now.getRefreshRate();
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
+            for (float r : now.getAlternativeRefreshRates()) fastest = Math.max(fastest, r);
+        return fastest;
+    }
 
     public LorieView(Context context, AttributeSet attrs) { super(context, attrs); }
 
@@ -422,44 +454,90 @@ public class LorieView extends SurfaceView implements InputStub {
         p.set(rounded == 1360 && height == 768 ? 1366 : rounded, height);
     }
 
-    private Matrix getInputTransform() {
+    private void updateInputTransform() {
         inputTransform.reset();
-        inputTransform.postTranslate(-inputViewport.left, -inputViewport.top);
-        inputTransform.postScale(inputSourceWidth / (float) inputViewport.width(), inputSourceHeight / (float) inputViewport.height());
-        inputTransform.postTranslate(inputSourceLeft, inputSourceTop);
-        return new Matrix(inputTransform);
+        if (inputViewport.width()>0 && inputViewport.height()>0) {
+            inputTransform.postTranslate(-inputViewport.left, -inputViewport.top);
+            inputTransform.postScale(inputSourceWidth / inputViewport.width(), inputSourceHeight / inputViewport.height());
+            inputTransform.postTranslate(inputSourceLeft, inputSourceTop);
+        }
+        if (mCallback != null)
+            mCallback.inputTransformChanged(p.x, p.y, new Matrix(inputTransform));
     }
 
-    private void updateInputTransform() {
-        if (mCallback != null)
-            mCallback.inputTransformChanged(p.x, p.y, getInputTransform());
+    /** Map a point from this view to the visible part of X using the renderer's current input transform. */
+    public boolean mapViewPointToDesktop(float[] point) {
+        if (inputSourceWidth <= 0 || inputSourceHeight <= 0 || p.x < 1 || p.y < 1 ||
+                point[0] < inputViewport.left || point[0] >= inputViewport.right ||
+                point[1] < inputViewport.top || point[1] >= inputViewport.bottom) return false;
+        inputTransform.mapPoints(point);
+        point[0] = Math.max(0, Math.min(p.x-1,point[0]));
+        point[1] = Math.max(0, Math.min(p.y-1,point[1]));
+        return true;
     }
 
     private static volatile int cappedDisplay = Display.INVALID_DISPLAY;
     private static volatile int cappedFramerate;
 
-    /** The X desktop runs at no more than this on that display, whatever the display says. INVALID_DISPLAY for none. */
+    /** The X desktop runs at no more than framerate (0: no limit) on that display, whatever the display says.
+     *  INVALID_DISPLAY for none. Applies at once: the X server paces Present and vblank by the rate it is sent. */
     public static void capFramerate(int displayId, int framerate) {
+        if (displayId == cappedDisplay && framerate == cappedFramerate) return;
         cappedFramerate = framerate;
         cappedDisplay = displayId;
+        for (MainActivity a : MainActivity.getInstances()) {
+            LorieView v = a.getLorieView();
+            if (v == null) continue;
+            v.voteRate();
+            if (v.p.x > 0 && v.p.y > 0) v.sendWindowChange();
+        }
+    }
+
+    private void voteRate() {
+        Display d = getDisplay();
+        if (d != null) preferDesktopRate(getHolder().getSurface(), d, d.getDisplayId());
+    }
+
+    private static volatile int hiddenFramerate;
+
+    /** While nobody sees the desktop (XDesk in the background, screen off): every X client, vsynced or not, runs at no
+     *  more than framerate. Programs keep running (audio, downloads, timers); only drawing slows. 0 lifts it. */
+    public static void hideDesktop(int framerate) {
+        if (framerate == hiddenFramerate) return;
+        hiddenFramerate = framerate;
+        for (MainActivity a : MainActivity.getInstances()) {
+            LorieView v = a.getLorieView();
+            if (v != null && v.p.x > 0 && v.p.y > 0) v.sendWindowChange();
+        }
+    }
+
+    /** fastestRate, held to the limit when the X desktop on displayId is capped (capFramerate). */
+    public static float desktopRate(Display display, int displayId) {
+        float rate = fastestRate(display);
+        int cap = cappedFramerate;
+        return displayId == cappedDisplay && cap > 0 ? Math.min(rate, cap) : rate;
+    }
+
+    private String outputName(Display d) {
+        if (d == null || d.getDisplayId() == Display.DEFAULT_DISPLAY) return "builtin";
+        // Samsung DeX presents the app on an external display, whichever kind of display Android reports for it
+        return SamsungDexUtils.checkDeXEnabled(activity) ? "dex" : "external";
     }
 
     private void sendWindowChange() {
-        String name;
-        int framerate = (int) (getDisplay() != null ? getDisplay().getRefreshRate() : 30);
-        if (getDisplay() != null && getDisplay().getDisplayId() == cappedDisplay)
-            framerate = Math.min(framerate, cappedFramerate);
-
-        if (getDisplay() == null || getDisplay().getDisplayId() == Display.DEFAULT_DISPLAY)
-            name = "builtin";
-        else if (SamsungDexUtils.checkDeXEnabled(activity))
-            name = "dex";
-        else
-            name = "external";
+        // The rate the surface asked for, not the current one: when this runs the panel may still be at 60 Hz before the
+        // vote takes effect, and the X server would then pace itself at 60 for good. Its ticks follow the real screen.
+        Display d = getDisplay();
+        int framerate = (int) (d != null ? desktopRate(d, d.getDisplayId()) : 30);
+        // The limit in force (that rate when a limit holds this desktop, else 0): the X server publishes it as
+        // _XDESX_FRAME_CAP for XDesk's Vulkan WSI layer, which holds the apps that do not wait for vblank
+        int frameCap = d != null && d.getDisplayId() == cappedDisplay && cappedFramerate > 0 ? framerate : 0;
+        int hidden = hiddenFramerate;
+        if (hidden > 0 && hidden < framerate) framerate = frameCap = hidden;
 
         // XDesk: the X screen's DPI goes along with its size (DISPLAY.md §4.1); 0 keeps what the X server has
         int dpi = activity.prefs != null ? activity.prefs.xdeskDpi.get() : 0;
-        sendWindowChange(mNativeContext, p.x, p.y, framerate, dpi, name);
+        sendWindowChange(mNativeContext, p.x, p.y, framerate, frameCap, dpi, outputName(d));
     }
 
     @Keep
@@ -627,7 +705,9 @@ public class LorieView extends SurfaceView implements InputStub {
 
     public void reloadPreferences(Prefs p) {
         String filtering = p.displayFilteringMode.get();
-        setFiltering(mNativeContext, "nearest".equals(filtering) ? GLES20.GL_NEAREST : GLES20.GL_LINEAR);
+        // 1 and 2 are the renderer's own upscalers (Catmull-Rom, FSR EASU), which sample linearly
+        setFiltering(mNativeContext, "nearest".equals(filtering) ? GLES20.GL_NEAREST : "sharp".equals(filtering) ? 1
+                : "fsr".equals(filtering) ? 2 : GLES20.GL_LINEAR);
         setFollowCursorPan(mNativeContext, p.zoomFollowsCursor.get());
         hardwareKbdScancodesWorkaround = p.hardwareKbdScancodesWorkaround.get();
         clipboardSyncEnabled = p.clipboardEnable.get();
@@ -640,7 +720,14 @@ public class LorieView extends SurfaceView implements InputStub {
     public static volatile java.util.function.Consumer<String> onClipboardFromX;
 
     void setClipboardText(String text) {
-        clipboard.setPrimaryClip(ClipData.newPlainText("X11 clipboard", text));
+        try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("X11 clipboard", text));
+        } catch (RuntimeException e) {
+            // A copy over Binder's ~1 MB transaction limit (TransactionTooLargeException) stays an X copy: the X
+            // server keeps serving it to X clients, only Android's clipboard does not get it.
+            android.util.Log.w("LorieView", "clipboard: " + text.length() + " chars stay on the X side: " + e);
+            return;
+        }
         java.util.function.Consumer<String> share = onClipboardFromX;
         if (share != null) share.accept(text);
 
@@ -655,13 +742,146 @@ public class LorieView extends SurfaceView implements InputStub {
     /** Text copied on a computer, to be what X pastes. Android's clipboard already has it, but cannot be read without the focus. */
     public void setComputerClipboard(String text) {
         computerClipboard = text;
-        if (clipboardSyncEnabled) sendClipboardAnnounce(mNativeContext);
+        if (clipboardSyncEnabled) sendClipboardAnnounce(mNativeContext, MIME_TEXT);
     }
 
+    /* What a clipboard carries, as lorie.h has it: the X server serves text as UTF8_STRING/STRING and an image as
+     * image/png. */
+    private static final int MIME_TEXT = 0, MIME_PNG = 1;
+    /* An image is read whole before it goes over the socket; the server and the app both stop at 64 MB. */
+    private static final int MAX_IMAGE = 64 << 20;
+    /* A decoded image is pixels in memory (4 bytes each) before it is a PNG: more than the PNG it is to become is not
+     * worth decoding to find that out. Past this budget an image is sampled down until it fits; one that does not fit
+     * even sampled (or whose PNG stays over the cap) is refused, and X hears an empty copy. */
+    private static final long MAX_PIXELS = MAX_IMAGE;
+
+    /** A compressed image is being read; one at a time: a burst of pastes waits for the copy that is being read, which
+     *  answers them all (the server hands one copy to every client that asked). */
+    private boolean readingClipboardImage;
+    private int clipboardRequest;
+
+    /** Android hands an image over as a content URI, never as bytes: read the first one as PNG (a screenshot already
+     *  is one). Runs on its own thread, see answerClipboardImage. */
+    private byte[] clipboardPng(ClipData clip) {
+        if (clip == null) return null;
+        ContentResolver resolver = getContext().getContentResolver();
+
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            Uri uri = clip.getItemAt(i).getUri();
+            if (uri == null) continue;
+            // The type of the item's own URI. A clip's description holds one entry per MIME type, not per item:
+            // getMimeType(i) is indexed by type, and a clip of two items that carries one type threw
+            // IndexOutOfBoundsException here - inside the answer an X client waits for, which then waited forever.
+            try {
+                String type = resolver.getType(uri);
+                if (type == null || !type.startsWith("image/")) continue;
+                byte[] png = "image/png".equals(type) ? pngAsIs(resolver, uri) : pngReencoded(resolver, uri);
+                if (png != null) return png;
+            } catch (IOException | SecurityException e) {
+                Log.w("CLIP", "clipboard image unreadable: " + e.getClass().getSimpleName());
+            }
+        }
+        return null;
+    }
+
+    /** A PNG item as it is, up to MAX_IMAGE. */
+    private static byte[] pngAsIs(ContentResolver resolver, Uri uri) throws IOException {
+        try (InputStream in = resolver.openInputStream(uri)) {
+            return in == null ? null : readFully(in, MAX_IMAGE);
+        }
+    }
+
+    /** Any other image (a photo is a JPEG) as a PNG: X clients are offered image/png only. Its size is read before it
+     *  is decoded - a 8000x6000 photo is 190 MB of pixels - and over MAX_PIXELS it is decoded sampled down by the
+     *  factor that fits (inSampleSize: w/n x h/n pixels). */
+    private static byte[] pngReencoded(ContentResolver resolver, Uri uri) throws IOException {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) return null;
+            BitmapFactory.decodeStream(in, null, bounds);   // null, and no pixels: only the size is wanted
+        }
+        if (bounds.outWidth < 1 || bounds.outHeight < 1) return null;
+
+        int sample = 1;
+        while ((long) (bounds.outWidth / sample) * (bounds.outHeight / sample) * 4 > MAX_PIXELS) sample *= 2;
+        if (bounds.outWidth / sample < 1 || bounds.outHeight / sample < 1) return null;
+
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = sample;
+        Bitmap bitmap;
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) return null;
+            bitmap = BitmapFactory.decodeStream(in, null, options);
+        }
+        if (bitmap == null) return null;
+        // The cap is on what goes over the socket: a PNG of noise can be larger than the pixels it came from
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        try {
+            return bitmap.compress(Bitmap.CompressFormat.PNG, 100, png) && png.size() <= MAX_IMAGE ? png.toByteArray() : null;
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private static byte[] readFully(InputStream in, int limit) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[64 * 1024];
+        for (int n; (n = in.read(buffer)) > 0; ) {
+            if (out.size() + n > limit) return null;
+            out.write(buffer, 0, n);
+        }
+        return out.size() > 0 ? out.toByteArray() : null;
+    }
+
+    /** Reads the phone's image and answers X with it, on its own thread: a photo is tens of megabytes of reading and
+     *  re-encoding, which is seconds on the thread that draws, takes input and asked for this. */
+    private void answerClipboardImage(int serial) {
+        byte[] png = null;
+        try {
+            png = clipboardPng(clipboard.getPrimaryClip());
+        } catch (RuntimeException | OutOfMemoryError e) {
+            Log.w("CLIP", "clipboard image unreadable");
+        }
+        byte[] result = png;
+        // Detach destroys the native context on the UI thread. Check and send on that same thread.
+        keyReleaseHandler.post(() -> {
+            readingClipboardImage = false;
+            if (mNativeContext == 0) return;
+            if (serial != clipboardRequest) {
+                if (imageRequested) requestClipboard(clipboardRequest);
+                return;
+            }
+            sendClipboardEvent(mNativeContext, result != null ? result : new byte[0],
+                    result != null ? MIME_PNG : MIME_TEXT, serial);
+        });
+    }
+
+    private boolean imageRequested;
+
     /** @noinspection unused*/ // It is used in native code
-    void requestClipboard() {
+    void requestClipboard(int serial) {
+        clipboardRequest = serial;
+        imageRequested = false;
+        try {
+            readClipboard(serial);
+        } catch (RuntimeException e) {
+            Log.w("CLIP", "clipboard unavailable");
+            sendClipboardEvent(mNativeContext, new byte[0], MIME_TEXT, serial);
+        }
+    }
+
+    private void readClipboard(int serial) {
         ClipDescription desc = clipboardSyncEnabled ? clipboard.getPrimaryClipDescription() : null;
         boolean isText = desc != null && (desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML));
+        if (!isText && desc != null && desc.hasMimeType("image/*")) {
+            imageRequested = true;
+            if (!readingClipboardImage) {
+                readingClipboardImage = true;
+                new Thread(() -> answerClipboardImage(serial), "xdesk-clipboard-image").start();
+            }
+            return;
+        }
         CharSequence clip = isText ? clipboard.getText() : null;
         // Without the focus Android reads nothing here. What a computer just copied is known anyway
         String fromComputer = computerClipboard;
@@ -670,7 +890,7 @@ public class LorieView extends SurfaceView implements InputStub {
 
         // A requesting X11 client blocks on a SelectionNotify, so this must always answer, even
         // with an empty string, or the request is left unresolved.
-        sendClipboardEvent(mNativeContext, text.getBytes(UTF_8));
+        sendClipboardEvent(mNativeContext, text.getBytes(UTF_8), MIME_TEXT, serial);
         if (!text.isEmpty())
             Log.d("CLIP", "sending clipboard contents, " + text.length() + " characters");  // never the text: every device's copies come here
     }
@@ -683,13 +903,12 @@ public class LorieView extends SurfaceView implements InputStub {
         ClipDescription desc = clipboard.getPrimaryClipDescription();
         // Below API 26 the clipboard carries no timestamp, so every change looks like a new one.
         long timestamp = desc == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O ? lastClipboardTimestamp + 1 : desc.getTimestamp();
-        if (clipboardSyncEnabled && desc != null &&
-                lastClipboardTimestamp < timestamp &&
-                desc.getMimeTypeCount() == 1 &&
-                (desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
-                        desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML))) {
+        boolean text = desc != null && (desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+                desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML));   // what requestClipboard reads as text
+        boolean image = desc != null && desc.hasMimeType("image/*");
+        if (clipboardSyncEnabled && desc != null && lastClipboardTimestamp < timestamp && (text || image)) {
             lastClipboardTimestamp = timestamp;
-            sendClipboardAnnounce(mNativeContext);
+            sendClipboardAnnounce(mNativeContext, text ? MIME_TEXT : MIME_PNG);
             Log.d("CLIP", "sending clipboard announce");
         }
     }
@@ -745,12 +964,13 @@ public class LorieView extends SurfaceView implements InputStub {
     @FastNative private native long nativeInit();
     // Not @FastNative: it joins the renderer thread and runs JNI code while tearing the view down
     private native void nativeDestroy(long ptr);
-    @FastNative private native void surfaceChanged(long ptr, Surface surface);
+    /** transformHint: the surface's buffer transform hint (SurfaceControl.BUFFER_TRANSFORM_*), the renderer draws pre-rotated for it. */
+    @FastNative private native void surfaceChanged(long ptr, Surface surface, int transformHint);
     @FastNative private native void setFiltering(long ptr, int filtering);
     @FastNative private native void setClipboardSyncEnabled(long ptr, boolean enabled, boolean ignored);
-    @FastNative private native void sendClipboardAnnounce(long ptr);
-    @FastNative private native void sendClipboardEvent(long ptr, byte[] text);
-    @FastNative private native void sendWindowChange(long ptr, int width, int height, int framerate, int dpi, String name);
+    @FastNative private native void sendClipboardAnnounce(long ptr, int mime);
+    @FastNative private native void sendClipboardEvent(long ptr, byte[] data, int mime, int serial);
+    @FastNative private native void sendWindowChange(long ptr, int width, int height, int framerate, int frameCap, int dpi, String name);
     @FastNative private native void setViewport(long ptr, int x, int y, int width, int height, int expectedWidth, int expectedHeight, int hiddenBottom);
     @FastNative private native void setRendererZoom(long ptr, int percent);
     @FastNative private native void setZoomAnchor(long ptr, float sourceX, float sourceY, float fracX, float fracY);
@@ -873,6 +1093,9 @@ public class LorieView extends SurfaceView implements InputStub {
 
     public boolean sendKeyEvent(int scanCode, int keyCode, boolean keyDown) { return sendKeyEvent(mNativeContext, scanCode, keyCode, keyDown); }
     @FastNative private native boolean sendKeyEvent(long ptr, int scanCode, int keyCode, boolean keyDown);
+
+    public void sendLayoutKey(int keysym, boolean down) { sendLayoutKey(mNativeContext, keysym, down); }
+    @FastNative private native void sendLayoutKey(long ptr, int keysym, boolean down);
 
     public void sendTextEvent(byte[] text) { sendTextEvent(mNativeContext, text); }
     @FastNative private native void sendTextEvent(long ptr, byte[] text);

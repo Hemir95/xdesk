@@ -26,9 +26,17 @@ extern "C" {
 
 struct lorie_shared_server_state;
 
-void lorieConfigureNotify(int width, int height, int framerate, int dpi, size_t name_size, char* name);
+void lorieConfigureNotify(int width, int height, int framerate, int frameCap, int dpi, size_t name_size, char* name);
 void lorieEnableClipboardSync(Bool enable);
-void lorieSendClipboardData(const char* data);
+/* What a clipboard carries: text, which this server serves as UTF8_STRING and STRING, or a PNG image it serves as
+ * image/png. */
+enum { LORIE_CLIPBOARD_TEXT = 0, LORIE_CLIPBOARD_PNG = 1 };
+/* The largest copy that crosses the socket. The app refuses a larger event and hangs up (it can not resynchronise a
+ * stream it did not read to the end), so this server never sends one: a copy that grows past it in conversion stays on
+ * the X side (clipboard.c). */
+#define LORIE_CLIPBOARD_MAX (64u << 20)
+
+void lorieSendClipboardData(const char* data, size_t len);
 void lorieInitClipboard(void);
 // XDesk: the X windows for the window exchange, see xwindows.c
 void lorieInitWindows(void);
@@ -37,9 +45,9 @@ void lorieDrainWindowsRequests(void);
 Bool lorieVidModeInit(ScreenPtr pScreen, uint32_t framerate);
 void lorieVidModeUpdate(ScreenPtr pScreen, uint32_t framerate);
 void lorieVidModeExtensionInit(void);
-void lorieRequestClipboard(void);
-void lorieHandleClipboardAnnounce(void);
-void lorieHandleClipboardData(const char* data);
+void lorieRequestClipboard(uint32_t serial);
+void lorieHandleClipboardAnnounce(uint32_t mime);
+void lorieHandleClipboardData(const char* data, size_t len, uint32_t mime, uint32_t serial);
 void lorieSetStylusEnabled(Bool enabled);
 void lorieSyncLockKeysState(uint8_t state);
 void lorieWakeServer(void);
@@ -48,6 +56,7 @@ void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d);
 // Starts the vsync callback chain: it keeps itself posted while there is a connection or a
 // pending vblank, and stops otherwise (see lorieChoreographerFrameCallback).
 void lorieSetChoreographer(AChoreographer* choreographer);
+void lorieSetDesktopRefreshPaused(int paused);
 void lorieActivityConnected(void);
 void lorieSendSharedServerState(int memfd);
 void lorieRegisterBuffer(LorieBuffer* buffer);
@@ -138,6 +147,7 @@ typedef enum {
     EVENT_SYNC_REPLY,
     EVENT_HEARTBEAT,
     EVENT_CURSOR_HIDDEN,
+    EVENT_LAYOUT_KEY,
 } eventType;
 
 typedef union {
@@ -146,11 +156,15 @@ typedef union {
         uint8_t t;
         uint16_t width, height, framerate;
         size_t name_size;
-        // On the wire this slot carries the X screen's DPI from XDesk (0: keep it); the server points it at the name it
-        // read after the event. Same layout as before, so an X server and an app of different versions still agree.
+        // On the wire this slot carries the X screen's DPI from XDesk (0: keep it) and the frame rate limit in force (0:
+        // none, also what an older app sends); the server points it at the name it read after the event. Same size and
+        // layout as before (arm64 only: 8 byte pointer), so an X server and an app of different versions still agree.
         union {
             char *name;
-            uint32_t dpi;
+            struct {
+                uint32_t dpi;
+                uint32_t frameCap;
+            };
         };
     } screenSize;
     struct {
@@ -171,6 +185,10 @@ typedef union {
         uint16_t key;
         uint8_t state;
     } key;
+    struct {
+        uint8_t t, state;
+        uint32_t sym;
+    } layoutKey;
     struct {
         uint8_t t;
         float x, y;
@@ -196,7 +214,13 @@ typedef union {
     } clipboardEnable;
     struct {
         uint8_t t;
-        uint32_t count;
+        uint32_t mime;
+    } clipboardAnnounce;
+    struct {
+        uint8_t t;
+        uint32_t count;  // Keep the original payload length offset even during an APK upgrade.
+        uint32_t mime;
+        uint32_t serial;
     } clipboardSend;
     struct {
         uint8_t t;
@@ -239,7 +263,7 @@ typedef struct {
  * Bump LORIE_SHARED_STATE_VERSION whenever struct lorie_shared_server_state (or anything in it) changes.
  */
 #define LORIE_SHARED_STATE_MAGIC 0x4b534458u /* "XDSK" */
-#define LORIE_SHARED_STATE_VERSION 1u
+#define LORIE_SHARED_STATE_VERSION 2u  /* serialized clipboard replies and frame handoff */
 
 struct lorie_shared_server_state {
     // Set by the X server once the state is mapped: LORIE_SHARED_STATE_MAGIC, _VERSION and sizeof(the state).
@@ -328,6 +352,10 @@ struct Renderer {
     ANativeWindow *defaultWin = nullptr, *win = nullptr;
     struct xorg_list addedBuffers{}, buffers{}, removedBuffers{};
     volatile jint filtering = GL_NEAREST;
+    /** The root's upscaler when it is not shown 1:1: 0 the filter above, 1 Catmull-Rom, 2 FSR 1 EASU. */
+    volatile jint upscale = 0;
+    /** Per upscaler (1, 2) and channel order (RGBA, BGRA); 0 when it did not build (the plain program then). */
+    GLuint g_upscale_program[2][2] = {{0, 0}, {0, 0}};
 
     pthread_t thread = 0;
     volatile bool stopping = false;
@@ -336,6 +364,11 @@ struct Renderer {
     volatile bool stateChanged = false, windowChanged = false, viewportChanged = false;
     struct lorie_shared_server_state* pendingState = nullptr;
     ANativeWindow* pendingWin = nullptr;
+    // ANATIVEWINDOW_TRANSFORM_* the compositor applies to win's buffers. The picture is drawn turned the other way
+    // so it reaches the panel upright without the compositor rotating it. Only rotations, 0 for a view's own surface.
+    int pendingTransform = 0, transform = 0;
+    // transform while the root and the cursor are drawn, 0 for everything else (GPU copies into pixmaps)
+    int ndcTransform = 0;
     volatile int viewportX = 0, viewportY = 0, viewportW = 0, viewportH = 0, expectedW = 0, expectedH = 0;
     volatile int hiddenBottom = 0;
     volatile int zoomPercent = 100;
@@ -407,7 +440,7 @@ struct Renderer {
     void addBuffer(LorieBuffer* buf);
     void removeBuffer(uint64_t id);
     void removeAllBuffers();
-    void setWindow(JNIEnv* env, jobject jsfc);
+    void setWindow(JNIEnv* env, jobject jsfc, int transformHint);
     void setViewport(int x, int y, int w, int h, int ew, int eh, int hidden);
     void setZoom(int percent);
     void setZoomAnchor(float sourceX, float sourceY, float fracX, float fracY);
@@ -428,7 +461,8 @@ struct Renderer {
     void bindTexture(GLuint id) const;
     void notifyGpuCopyDone() const;
     void reportViewport(int dstX, int dstY, int dstW, int dstH, float left, float top, float width, float height);
-    void drawRegion(GLuint id, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint8_t flip);
+    void drawRegion(GLuint id, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint8_t flip,
+                    GLuint program = 0);
     void drawCursor(float displayWidth, float displayHeight, float sourceLeft, float sourceTop, float cursorX, float cursorY);
 };
 #endif

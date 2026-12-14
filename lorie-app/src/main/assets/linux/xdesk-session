@@ -15,6 +15,15 @@ export NO_AT_BRIDGE=1
 # D-Bus needs a machine id; the image has none of its own
 # The system files below are written once, as root; the --user pass has their environment already (exec keeps it)
 if [ "$1" != --user ] && [ "$1" != --bus ]; then
+# Only the root pass installs the WSI layer. The vendor ICD requires Kopper for GL swaps.
+if [ "${XDESK_VENDOR_VULKAN:-0}" = 1 ]; then
+    if [ -r /usr/local/bin/xdesx-gpu-env ] && . /usr/local/bin/xdesx-gpu-env; then
+        export XDESK_KOPPER=1
+    else
+        echo "Vendor runtime unavailable, using Turnip" >&2
+        unset XDESK_VENDOR_VULKAN XDESK_GPU_DIR
+    fi
+fi
 [ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id 2>/dev/null
 mkdir -p /var/lib/dbus && [ -s /var/lib/dbus/machine-id ] || cp /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null
 fi

@@ -4,6 +4,8 @@
 -keep class com.termux.x11.LorieView {
     native <methods>;
     void resetIme();
+    void requestClipboard(int);
+    void setClipboardText(java.lang.String);
 }
 
 -keep class com.termux.x11.CmdEntryPoint {

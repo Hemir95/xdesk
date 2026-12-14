@@ -23,7 +23,9 @@
     <string name="xd_bl_about_termux_note">The Termux desktops are separate and keep working. Both can run at once; the external screen shows one, switch in the Launchpad.</string>
     <string name="xd_bl_graphics">Graphics</string>
     <string name="xd_bl_gpu">GPU acceleration (Snapdragon)</string>
-    <string name="xd_bl_gpu_note">OpenGL through Zink on Turnip. Off: software rendering</string>
+    <string name="xd_bl_gpu_note">OpenGL via Zink. Turn off for software rendering.</string>
+    <string name="xd_bl_vendor">Qualcomm Vulkan</string>
+    <string name="xd_bl_vendor_note">Test the phone driver on next start. If the test fails, use Turnip.</string>
     <string name="xd_bl_gpu_restart">Takes effect the next time the desktop starts</string>
     <string name="xd_bl_upkeep">Upkeep</string>
     <string name="xd_bl_space">Space used</string>

@@ -465,7 +465,9 @@ final class BuiltinLinux {
         writeAsset("xdesk-session");
         // The desktop runs as xdesk (xdesk-asuser says how; sudo comes with xdesk-core)
         writeAsset("xdesk-asuser");
+        boolean vendor = gpu && prepareVendor();
         ProcessBuilder s = new ProcessBuilder(containerCmd("/usr/local/bin/xdesk-session",
+                "XDESK_VENDOR_VULKAN=" + (vendor ? 1 : 0),
                 "XDESK_PIPEWIRE=" + (pipewire ? 1 : 0), "XDESK_APPS_ONLY=" + (appsOnly ? 1 : 0)));
         s.environment().remove("LD_PRELOAD");
         s.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(new File(logDir(), "session.log")));
@@ -518,6 +520,85 @@ final class BuiltinLinux {
         "/usr/local/bin/xdesk-sshd"));
 
     /** The command line that runs a shell script inside the container, with the session's environment. */
+    private static final String VENDOR_PROBE = "/usr/local/bin/xdesx-probe-vulkan";
+    private String gpuBundleId;
+
+    private synchronized String gpuBundleId() throws IOException {
+        if (gpuBundleId == null) {
+            try (BufferedReader in = new BufferedReader(new java.io.InputStreamReader(
+                    c.getAssets().open("linux/xdesx-gpu.id"), StandardCharsets.US_ASCII))) {
+                String id = in.readLine();
+                if (id == null || !id.matches("[0-9a-f]{64}")) throw new IOException("Invalid GPU bundle ID");
+                gpuBundleId = id;
+            }
+        }
+        return gpuBundleId;
+    }
+
+    boolean canProbeVendorDriver() {
+        return installed() && gpu() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                && new File("/dev/kgsl-3d0").exists() && new File("/vendor/lib64/hw/vulkan.adreno.so").canRead();
+    }
+
+    boolean vendorRequested() {
+        return c.getSharedPreferences(PREFS, 0).getBoolean("vendor-vulkan", false);
+    }
+
+    void requestVendor(boolean enabled) {
+        c.getSharedPreferences(PREFS, 0).edit().putBoolean("vendor-vulkan", enabled).apply();
+    }
+
+    // The test presents to an X window. Run after X is listening, before starting XFCE.
+    private boolean prepareVendor() throws InterruptedException {
+        if (!vendorRequested() || !canProbeVendorDriver()) return false;
+        try {
+            prepareGpuBundle();
+            String key = android.os.Build.FINGERPRINT + "/" + gpuBundleId();
+            if (!key.equals(c.getSharedPreferences(PREFS, 0).getString("vendor-probe", ""))) {
+                probeVendorDriver();
+                c.getSharedPreferences(PREFS, 0).edit().putString("vendor-probe", key).apply();
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            requestVendor(false);
+            appendLog("Qualcomm Vulkan unavailable, using Turnip: " + e);
+            return false;
+        }
+    }
+
+    private void probeVendorDriver() throws IOException, InterruptedException {
+        writeAsset("xdesx-probe-vulkan");
+        ProcessBuilder builder = new ProcessBuilder(containerCmd(VENDOR_PROBE));
+        builder.environment().remove("LD_PRELOAD");
+        builder.redirectErrorStream(true).redirectOutput(new File(logDir(), "vendor-probe.log"));
+        Process process = builder.start();
+        try {
+            if (!process.waitFor(90, java.util.concurrent.TimeUnit.SECONDS))
+                throw new IOException("Qualcomm Vulkan test timed out");
+            if (process.exitValue() != 0) throw new IOException("Qualcomm Vulkan test failed (vendor-probe.log)");
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
+    private synchronized void prepareGpuBundle() throws IOException {
+        String id = gpuBundleId();
+        File dir = new File(rootfs, "usr/local/lib/xdesk-gpu");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create GPU runtime directory");
+        File archive = new File(dir, id + ".tgz");
+        if (!new File(dir, id + "/.ready").isFile() && !archive.isFile()) {
+            File tmp = File.createTempFile("gpu-", ".part", dir);
+            try {
+                try (InputStream in = c.getAssets().open("linux/xdesx-gpu.tgz")) {
+                    java.nio.file.Files.copy(in, tmp.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                java.nio.file.Files.move(tmp.toPath(), archive.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } finally { tmp.delete(); }
+        }
+        writeAsset("xdesx-gpu-env");
+        writeAsset("xdesx-gpu.id");
+    }
+
     private List<String> containerCmd(String script, String... env) {
         List<String> cmd = new ArrayList<>();
         cmd.add(burrow());
@@ -526,6 +607,19 @@ final class BuiltinLinux {
         cmd.add("-b"); cmd.add(shm().getPath() + ":/dev/shm");
         cmd.add("-b"); cmd.add("/proc");
         cmd.add("-b"); cmd.add("/sys");
+        boolean vendorSession = VENDOR_PROBE.equals(script)
+                || ("/usr/local/bin/xdesk-session".equals(script)
+                    && java.util.Arrays.asList(env).contains("XDESK_VENDOR_VULKAN=1"));
+        if (vendorSession) {
+            for (String path : new String[]{"/system", "/system_ext", "/product", "/vendor", "/apex", "/linkerconfig"}) {
+                cmd.add("-b");
+                cmd.add(path);
+                cmd.add("-k");
+                cmd.add(path);
+            }
+            cmd.add("-k");
+            cmd.add("/usr/local/lib/xdesk-gpu");   // xdesx-gpu-env's gpu_base: the two must name one directory
+        }
         // The home XDesk keeps (a reset leaves it) is the user xdesk's; root's own /root is the system's
         new File(rootfs, "home/xdesk").mkdirs();  // the binding's place, in a system from before too
         // -B: walked like the rootfs, so absolute symlinks in home are guest paths (with -b the kernel
@@ -554,6 +648,7 @@ final class BuiltinLinux {
         cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         cmd.add("HOME=/root"); cmd.add("USER=root"); cmd.add("LOGNAME=root"); cmd.add("SHELL=/bin/bash");
         cmd.add("TERM=xterm-256color");
+        if (vendorSession) cmd.add("HYBRIS_ANDROID_SDK_VERSION=" + android.os.Build.VERSION.SDK_INT);
         if (phoneStorage) cmd.add("XDESK_PHONE_STORAGE=1");
         // English; the system's own locale (update-locale, /etc/default/locale) wins in xdesk-session
         cmd.add("LANG=en_US.UTF-8");
@@ -1068,7 +1163,7 @@ final class BuiltinLinux {
     /** The last lines of the app's, the X server's and the session's logs, for the log page. */
     String logTail() {
         StringBuilder sb = new StringBuilder();
-        for (String name : new String[]{"xdesk.log", "x.log", "session.log"}) {
+        for (String name : new String[]{"xdesk.log", "x.log", "session.log", "vendor-probe.log"}) {
             sb.append("== ").append(name).append('\n');
             sb.append(tail(new File(logDir(), name), 60)).append('\n');
         }

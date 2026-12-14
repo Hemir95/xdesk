@@ -520,10 +520,9 @@ int LorieViewResources::xcallback(int fd, int events) {
                 case EVENT_CLIPBOARD_SEND: {
                     // As on the other side: anything larger is refused, the stream can not be
                     // resynchronised after swallowing it.
-                    const size_t maxClipboard = 64u << 20;
                     if (!e.clipboardSend.count)
                         break;
-                    if (e.clipboardSend.count > maxClipboard) {
+                    if (e.clipboardSend.count > LORIE_CLIPBOARD_MAX) {
                         log(ERROR, "Refusing a clipboard of %u bytes", e.clipboardSend.count);
                         return xcallback(fd, ALOOPER_EVENT_HANGUP);
                     }
@@ -552,7 +551,7 @@ int LorieViewResources::xcallback(int fd, int events) {
                     break;
                 }
                 case EVENT_CLIPBOARD_REQUEST: {
-                    env->CallVoidMethod(thiz, env->GetMethodID(env->GetObjectClass(thiz), "requestClipboard", "()V"));
+                    env->CallVoidMethod(thiz, env->GetMethodID(env->GetObjectClass(thiz), "requestClipboard", "(I)V"), (jint) e.sync.serial);
                     break;
                 }
                 case EVENT_SHARED_SERVER_STATE: {
@@ -748,10 +747,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 r->~LorieViewResources();
                 free(r);
             }},
-            {"surfaceChanged", "(JLandroid/view/Surface;)V", (void *) +[](JNIEnv *env, __unused jobject thiz, jlong ptr, jobject sfc) {
+            {"surfaceChanged", "(JLandroid/view/Surface;I)V", (void *) +[](JNIEnv *env, __unused jobject thiz, jlong ptr, jobject sfc, jint transformHint) {
                 auto* r = (LorieViewResources*) ptr;
                 if (!r || r->destroyed) return;
-                r->renderer.setWindow(env, sfc);
+                r->renderer.setWindow(env, sfc, transformHint);
             }},
             {"setViewport", "(JIIIIIII)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint x, jint y, jint w, jint h, jint ew, jint eh, jint hidden) {
                 auto* r = (LorieViewResources*) ptr;
@@ -807,22 +806,26 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 auto* r = (LorieViewResources*) ptr;
                 sendEvent(r, .clipboardEnable = { .t = EVENT_CLIPBOARD_ENABLE, .enable = enable });
             }},
-            {"sendClipboardAnnounce", "(J)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr) {
+            {"sendClipboardAnnounce", "(JI)V", (void *) +[](__unused JNIEnv *env, __unused jobject thiz, jlong ptr, jint mime) {
                 auto* r = (LorieViewResources*) ptr;
-                sendEvent(r, .type = EVENT_CLIPBOARD_ANNOUNCE);
+                sendEvent(r, .clipboardAnnounce = { .t = EVENT_CLIPBOARD_ANNOUNCE, .mime = (uint32_t) mime });
             }},
-            {"sendClipboardEvent", "(J[B)V", (void *) +[](JNIEnv *env, __unused jobject thiz, jlong ptr, jbyteArray text) {
+            {"sendClipboardEvent", "(J[BII)V", (void *) +[](JNIEnv *env, __unused jobject thiz, jlong ptr, jbyteArray data, jint mime, jint serial) {
                 auto* r = (LorieViewResources*) ptr;
-                if (r && r->connFd != -1 && text) {
-                    jsize length = env->GetArrayLength(text);
-                    jbyte* str = env->GetByteArrayElements(text, nullptr);
-                    if (!str) return;
-                    lorieEvent e = { .clipboardSend = { .t = EVENT_CLIPBOARD_SEND, .count = (uint32_t) length } };
-                    lorieSendEvent(r, e, str, (size_t) length);
-                    env->ReleaseByteArrayElements(text, str, JNI_ABORT);
+                if (r && r->connFd != -1 && data) {
+                    jsize length = env->GetArrayLength(data);
+                    // An oversized reply must complete the request without desynchronizing the socket.
+                    if ((uint32_t) length > LORIE_CLIPBOARD_MAX) length = 0;
+                    // An empty copy is an event too (an image that could not be read is answered with one) and has no
+                    // bytes to pin.
+                    jbyte* bytes = length ? env->GetByteArrayElements(data, nullptr) : nullptr;
+                    if (length && !bytes) return;
+                    lorieEvent e = { .clipboardSend = { .t = EVENT_CLIPBOARD_SEND, .count = (uint32_t) length, .mime = (uint32_t) mime, .serial = (uint32_t) serial } };
+                    lorieSendEvent(r, e, bytes, (size_t) length);
+                    if (bytes) env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
                 }
             }},
-            {"sendWindowChange", "(JIIIILjava/lang/String;)V", (void *) +[](__unused JNIEnv* env, __unused jobject cls, jlong ptr, jint width, jint height, jint framerate, jint dpi, jstring jname) {
+            {"sendWindowChange", "(JIIIIILjava/lang/String;)V", (void *) +[](__unused JNIEnv* env, __unused jobject cls, jlong ptr, jint width, jint height, jint framerate, jint frameCap, jint dpi, jstring jname) {
                 auto* r = (LorieViewResources*) ptr;
                 if (r && r->connFd != -1) {
                     const char *name = (!jname || width <= 0 || height <= 0) ? nullptr : env->GetStringUTFChars(jname, JNI_FALSE);
@@ -833,6 +836,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                     e.screenSize.framerate = (uint16_t) framerate;
                     e.screenSize.name_size = name ? strlen(name) : 0;
                     e.screenSize.dpi = dpi > 0 ? (uint32_t) dpi : 0;
+                    e.screenSize.frameCap = frameCap > 0 ? (uint32_t) frameCap : 0;
                     lorieSendEvent(r, e, name, name ? strlen(name) : 0);
                     if (name)
                         env->ReleaseStringUTFChars(jname, name);
@@ -882,6 +886,12 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                     sendEvent(r, .key = { .t = EVENT_KEY, .key = (uint16_t) (code + 8), .state = key_down });
                 }
                 return true;
+            }},
+            {"sendLayoutKey", "(JIZ)V", (void *) +[](__unused JNIEnv* env, __unused jobject cls, jlong ptr, jint sym, jboolean down) {
+                lastInputTimestampMs = nowMs();
+                auto* r = (LorieViewResources*) ptr;
+                if (r && r->connFd != -1)
+                    sendEvent(r, .layoutKey = { .t = EVENT_LAYOUT_KEY, .state = down, .sym = (uint32_t) sym });
             }},
             {"sendTextEvent", "(J[B)V", (void *)&sendTextEvent},
             {"requestConnection", "(J)Z", (void *)&requestConnection},
