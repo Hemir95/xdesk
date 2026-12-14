@@ -113,10 +113,9 @@ final class WirelessDisplay {
     /** New injectors after one died, before giving up. */
     private static final int MAX_INJECTOR_RETRIES = 3;
     /** Pixels per second at 1920x1080 and 60 fps; text on a desktop needs a fair rate. */
-    private static final int BITRATE_1080P = 12_000_000, MIN_BITRATE = 4_000_000, WIRED_FPS = 120;
-    private static final int CALM_SECONDS_TO_RISE = 4;
+    private static final int BITRATE_1080P = 12_000_000, MIN_BITRATE = 4_000_000, WIRED_FPS = 120, WIRELESS_FPS = 60;
     /** Over a network the bit rate follows how much of each second went into waiting for the socket. */
-    private volatile int fullBitrate, currentBitrate, calmSeconds;
+    private volatile int fullBitrate, currentBitrate;
     private volatile boolean receiverBehind;
     private final java.util.concurrent.atomic.AtomicLong writeNanos = new java.util.concurrent.atomic.AtomicLong();
 
@@ -1325,6 +1324,16 @@ final class WirelessDisplay {
         return inputReceiver && webLost;
     }
 
+    // A 60 Hz virtual display on a 120 Hz compositor can miss alternate composition
+    // slots even with a steady 60 fps producer. Keep the display on the compositor
+    // clock and cap the encoder separately. Do not double the transmitted rate.
+    private int wirelessRefresh() {
+        if (web) return 0;
+        Display panel = context.getSystemService(android.hardware.display.DisplayManager.class)
+                .getDisplay(Display.DEFAULT_DISPLAY);
+        return panel != null && LorieView.fastestRate(panel) >= 119 ? 120 : WIRELESS_FPS;
+    }
+
     private boolean wired() {
         return LOOPBACK.equals(address);
     }
@@ -1575,7 +1584,8 @@ final class WirelessDisplay {
             int dpi = density(width);
             int id;
             try {
-                id = i.createVirtualDisplay("XDesk wireless", width, height, dpi, input, encoderWired ? WIRED_FPS : 0);
+                int refresh = encoderWired ? WIRED_FPS : wirelessRefresh();
+                id = i.createVirtualDisplay("XDesk wireless", width, height, dpi, input, refresh);
             } catch (IllegalStateException e) {
                 finalMessage(R.string.xd_wireless_no_display, ShellText.localize(context, String.valueOf(e.getMessage())));
                 running = false;
@@ -1718,21 +1728,12 @@ final class WirelessDisplay {
         if (running && displayId != Display.INVALID_DISPLAY) resizeTo = new int[]{streamWidth, streamHeight};
     }
 
-    private long lastBitrateCheck;
-
-    private void adjustBitrate(MediaCodec encoder) {
-        double busy = writeNanos.getAndSet(0) / 1e9;
+    private void adjustBitrate(MediaCodec encoder, WirelessRate rate, long peakNs) {
+        long busy = writeNanos.getAndSet(0);
         boolean behind = receiverBehind;
         receiverBehind = false;
-        if (wired() || webLost) return;
-        int next = currentBitrate;
-        if (behind || busy > 0.45) {
-            next = Math.max(MIN_BITRATE, currentBitrate * 7 / 10);
-            calmSeconds = 0;
-        } else if (busy < 0.15 && ++calmSeconds >= CALM_SECONDS_TO_RISE) {
-            next = Math.min(fullBitrate, currentBitrate * 115 / 100);
-            calmSeconds = 0;
-        }
+        if (wired() || webLost || macPass != null) return;
+        int next = rate.next(currentBitrate, fullBitrate, busy, peakNs, behind);
         if (next == currentBitrate) return;
         currentBitrate = next;
         Log.i(TAG, "bit rate " + next);
@@ -1743,6 +1744,11 @@ final class WirelessDisplay {
 
     private void pump(MediaCodec encoder, boolean[] died, int id) throws IOException {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        WirelessRate rate = new WirelessRate();
+        writeNanos.set(0);
+        long lastBitrateCheck = SystemClock.uptimeMillis(), peakNs = 0;
+        long rateStart = System.nanoTime(), peakWrite = 0, lastPicture = 0;
+        int pictures = 0, gaps = 0;
         android.hardware.display.DisplayManager dm = context.getSystemService(android.hardware.display.DisplayManager.class);
         long checked = SystemClock.uptimeMillis();
         boolean suspended = false;
@@ -1767,7 +1773,8 @@ final class WirelessDisplay {
             }
             if (SystemClock.uptimeMillis() - lastBitrateCheck >= 1000) {
                 lastBitrateCheck = SystemClock.uptimeMillis();
-                adjustBitrate(encoder);
+                adjustBitrate(encoder, rate, peakNs);
+                peakNs = 0;
             }
             if (webLost && SystemClock.uptimeMillis() > graceUntil) {
                 Log.i(TAG, "browser did not come back");
@@ -1796,8 +1803,27 @@ final class WirelessDisplay {
                     int flags = ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 ? 1 : 0)
                         | ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ? 2 : 0);
                     byte[] head = ByteBuffer.allocate(9).putLong(info.presentationTimeUs).put((byte) flags).array();
+                    long before = System.nanoTime();
                     synchronized (writeLock) {
-                        if (macPass == null) writeMessage(VIDEO_FRAME, head, data, info.size);
+                        if (macPass == null && !webLost) {
+                            writeMessage(VIDEO_FRAME, head, data, info.size);
+                            if ((flags & 1) == 0 && !webLost) {
+                                long now = System.nanoTime();
+                                peakNs = Math.max(peakNs, now - before);
+                                peakWrite = Math.max(peakWrite, now - before);
+                                if (lastPicture != 0 && now - lastPicture > 40_000_000L) gaps++;
+                                lastPicture = now;
+                                pictures++;
+                                if (now - rateStart >= 2_000_000_000L) {
+                                    Log.i(TAG, "desktop sent_fps=" + Math.round(pictures * 1e10 / (now - rateStart)) / 10f
+                                            + " gaps40=" + gaps + " write_peak_ms=" + peakWrite / 1e6
+                                            + " bitrate=" + currentBitrate);
+                                    rateStart = now;
+                                    pictures = gaps = 0;
+                                    peakWrite = 0;
+                                }
+                            }
+                        }
                     }
                 }
             } finally {
@@ -1815,7 +1841,7 @@ final class WirelessDisplay {
                 Log.i(TAG, "no " + WIRED_FPS + " fps at " + w + "x" + h + ": " + e);
             }
         }
-        return encoderAt(w, h, 60);
+        return encoderAt(w, h, WIRELESS_FPS);
     }
 
     private MediaCodec encoderAt(int w, int h, int fps) throws IOException {
@@ -1824,7 +1850,6 @@ final class WirelessDisplay {
         long rate = (long) BITRATE_1080P * w * h / (1920L * 1080L);
         fullBitrate = (int) Math.max(MIN_BITRATE, rate);
         currentBitrate = fullBitrate;
-        calmSeconds = 0;
         f.setInteger(MediaFormat.KEY_BIT_RATE, fullBitrate);
         f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10);

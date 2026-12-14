@@ -29,6 +29,8 @@ final class Video {
     private final Listener listener;
     private MediaCodec codec;
     private Output output;
+    private DecodePressure pressure;
+    private boolean projector;
     private String mime;
     private int width, height, maxInput;
     // The phone sends SPS/PPS once per format; kept so a reset decoder can start again from the next key frame
@@ -42,6 +44,7 @@ final class Video {
 
     void format(int codecId, int w, int h) {
         release();
+        pressure = new DecodePressure();
         config = null;
         broken = false;
         plainFormat = false;
@@ -77,6 +80,19 @@ final class Video {
             }
             boolean key = (flags & FLAG_KEY) != 0;
             if (needKey && !key) return true;
+            // Keep feeding references until the requested IDR arrives. A transient burst
+            // that already drained doesn't warrant flushing the entire decoder.
+            if (key && config != null && pressure.resyncAtKey(System.nanoTime(), output.pending())) {
+                Log.i(MainActivity.TAG, "resync decoder at key, pending=" + output.pending());
+                output.quit();
+                if (output.isAlive() || output.failed) {
+                    release();
+                    if (!create()) return true;
+                } else {
+                    codec.flush();
+                    startOutput();
+                }
+            }
             if (!configQueued) {
                 if (config == null) return true;
                 if (queue(config, config.length, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != QUEUED) return behind();
@@ -94,8 +110,7 @@ final class Video {
             }
             if (r != QUEUED) return behind();
             needKey = false;
-
-            return false;
+            return output.completed != 0 && pressure.requestKey(System.nanoTime(), output.pending());
         } catch (IllegalStateException e) {
             // CodecException is one: the decoder is unusable, the next frame makes a new one
             Log.w(MainActivity.TAG, "decoder error: " + e);
@@ -127,7 +142,9 @@ final class Video {
         return QUEUED;
     }
 
-    private boolean create() {
+    private boolean create() { return create(!plainFormat); }
+
+    private boolean create(boolean vendor) {
         try {
             codec = MediaCodec.createDecoderByType(mime);
             MediaFormat f = MediaFormat.createVideoFormat(mime, width, height);
@@ -135,6 +152,9 @@ final class Video {
             if (!plainFormat) {
                 f.setInteger("low-latency", 1);
                 f.setInteger("priority", 0);
+                f.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+                if (android.os.Build.VERSION.SDK_INT >= 23) f.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
+                if (vendor) MoonlightCodec.configure(f, codec.getName());
                 // Amlogic decoders hold about 5 frames (100 ms) before showing anything; this private key makes
                 // them output each frame as it is decoded (Moonlight does the same)
                 f.setInteger("vdec-lowlatency", 1);
@@ -144,6 +164,7 @@ final class Video {
         } catch (Exception e) {
             Log.w(MainActivity.TAG, "decoder " + mime + " " + width + "x" + height + ": " + e);
             releaseCodec();
+            if (vendor) return create(false);
             if (!plainFormat) {
                 // Some decoders refuse keys they do not know
                 plainFormat = true;
@@ -154,11 +175,16 @@ final class Video {
             return false;
         }
         Log.i(MainActivity.TAG, "decoder " + codec.getName() + " " + mime + " " + width + "x" + height);
-        output = new Output(codec, listener);
+        projector = vendor && MoonlightCodec.projector(codec.getName());
+        startOutput();
+        return true;
+    }
+
+    private void startOutput() {
+        output = new Output(codec, listener, pressure, projector);
         output.start();
         configQueued = false;
         needKey = true;
-        return true;
     }
 
     void release() {
@@ -185,24 +211,37 @@ final class Video {
     static final class Output extends Thread {
         private final MediaCodec codec;
         private final Listener listener;
-        private final ConcurrentHashMap<Long, Long> received = new ConcurrentHashMap<>();
+        private final DecodePressure pressure;
+        private final boolean projector;
+        private volatile long submitted, completed;
+        private final ConcurrentHashMap<Long, long[]> received = new ConcurrentHashMap<>();
         volatile boolean quit, failed;
 
-        Output(MediaCodec codec, Listener listener) {
+        Output(MediaCodec codec, Listener listener, DecodePressure pressure, boolean projector) {
             super("video-out");
+            this.pressure = pressure;
+            this.projector = projector;
             this.codec = codec;
             this.listener = listener;
         }
 
+        long pending() { return Math.max(0, submitted - completed); }
+
         void received(long pts) {
             // Dropped frames never come out; do not let their entries pile up
             if (received.size() > 120) received.clear();
-            received.put(pts, System.nanoTime());
+            received.put(pts, new long[] { System.nanoTime(), ++submitted });
         }
 
         @Override
         public void run() {
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            if (projector) {
+                try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY); }
+                catch (RuntimeException ignored) { }
+            }
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo(), newer = new MediaCodec.BufferInfo();
+            int stale = 0;
+            long inputStart = 0;
             long statStart = System.nanoTime(), sum = 0, max = 0;
             int frames = 0;
             boolean shown = false;
@@ -210,15 +249,23 @@ final class Video {
                 try {
                     int i = codec.dequeueOutputBuffer(info, 10_000);
                     if (i < 0) continue;
-                    Long t = received.remove(info.presentationTimeUs);
-                    // When behind, skip presentation only if a replacement is already decoded.
-                    // Never discard the last frame of an idle desktop or skip compressed references.
-                    for (int n = 0; shown && n < 4 && t != null && System.nanoTime() - t > 40_000_000L; n++) {
-                        int newer = codec.dequeueOutputBuffer(info, 0);
-                        if (newer < 0) break;
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                         codec.releaseOutputBuffer(i, false);
-                        i = newer;
-                        t = received.remove(info.presentationTimeUs);
+                        continue;
+                    }
+                    long[] t = received.remove(info.presentationTimeUs);
+                    // Only replace an old picture with a ready decoded one, never codec config.
+                    for (int n = 0; shown && n < 4 && t != null && System.nanoTime() - t[0] >= 33_333_333L; n++) {
+                        int next = codec.dequeueOutputBuffer(newer, 0);
+                        if (next < 0) break;
+                        if ((newer.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            codec.releaseOutputBuffer(next, false);
+                            break;
+                        }
+                        stale++;
+                        codec.releaseOutputBuffer(i, false);
+                        i = next;
+                        t = received.remove(newer.presentationTimeUs);
                     }
                     codec.releaseOutputBuffer(i, true);
                     if (!shown) {
@@ -227,14 +274,19 @@ final class Video {
                     }
                     long now = System.nanoTime();
                     if (t != null) {
-                        long d = now - t;
+                        long d = now - t[0];
+                        completed = Math.max(completed, t[1]);
+                        pressure.output(d, pending());
                         sum += d;
                         max = Math.max(max, d);
                         frames++;
                     }
                     if (now - statStart > 5_000_000_000L && frames > 0) {
-                        Log.i(MainActivity.TAG, String.format("decode avg %.1fms max %.1fms, %.1f fps",
-                                sum / 1e6 / frames, max / 1e6, frames * 1e9 / (now - statStart)));
+                        Log.i(MainActivity.TAG, String.format("decode avg %.1fms max %.1fms, %.1f fps input=%.1f pending=%d stale=%d",
+                                sum / 1e6 / frames, max / 1e6, frames * 1e9 / (now - statStart),
+                                (submitted - inputStart) * 1e9 / (now - statStart), pending(), stale));
+                        inputStart = submitted;
+                        stale = 0;
                         statStart = now;
                         sum = max = 0;
                         frames = 0;
