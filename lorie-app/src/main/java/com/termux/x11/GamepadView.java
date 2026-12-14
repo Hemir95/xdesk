@@ -134,7 +134,8 @@ final class GamepadView extends FrameLayout {
 
     /** The app on the external display: its layout. */
     void setPackage(String p) {
-        if (p != null && p.equals(pkg)) return;
+        if (layout != null && java.util.Objects.equals(p, pkg)) return;
+        pad.release();
         pkg = p;
         if (editing) return;
         layout = store.forApp(p);

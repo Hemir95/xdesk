@@ -21,6 +21,109 @@ public class PointerFeelTest {
         return rec;
     }
 
+    private static float desktopGain(float dpPerMs, int interval) {
+        return desktopGain(dpPerMs, interval, false);
+    }
+
+    private static float desktopGain(float dpPerMs, int interval, boolean systemPointer) {
+        Tuning t = new Tuning();
+        t.desktopPad = true;
+        t.systemPointerAcceleration = systemPointer;
+        Recorder rec = new Recorder();
+        Touchpad pad = new Touchpad(t, new FakeScheduler(), rec);
+        Touches e = new Touches();
+        pad.onTouch(e.set(Touches.DOWN, 0, 0).pointer(0, 0, 0));
+        int initial = 0;
+        for (int ms = interval; ms <= 800; ms += interval) {
+            pad.onTouch(e.set(Touches.MOVE, 0, ms).pointer(0, dpPerMs * ms, 0));
+            if (ms == 400) initial = rec.moveX;
+        }
+        return (rec.moveX - initial) / (400 * dpPerMs);
+    }
+
+    @Test public void hdmiPointerReportsConstantGainAcrossSpeedsAndReportRates() {
+        for (float speed : new float[]{0.25f, 0.5f, 1f, 2f, 5f})
+            for (int interval : new int[]{8, 16})
+                assertEquals(1f, desktopGain(speed, interval, true), 0.001f);
+    }
+
+    @Test public void desktopGainProgressesThroughMidrangeAcrossReportRates() {
+        float previous = 0;
+        for (float speed : new float[]{0.1f, 0.35f, 0.65f, 0.9f, 1.4f, 2f}) {
+            float gain = desktopGain(speed, 8);
+            assertTrue(gain > previous);
+            if (previous > 0) assertTrue(gain - previous < 0.25f);
+            assertEquals(gain, desktopGain(speed, 16), 0.03f);
+            previous = gain;
+        }
+    }
+
+    @Test public void desktopFastSwipesGetAGentleTrim() {
+        for (float speed : new float[]{0.5f, 1f, 2f, 3f, 5f}) {
+            float previousGain = 1f + 1.25f * speed / (1f + speed);
+            float measuredGain = desktopGain(speed, 8);
+            if (speed <= 1f) assertEquals(previousGain, measuredGain, 0.006f);
+            else assertTrue(measuredGain < previousGain * 0.99f && measuredGain > previousGain * 0.94f);
+        }
+    }
+
+    @Test public void threeFingerDragNeedsARestAndReleasesOnLiftOrCancel() {
+        for (boolean cancel : new boolean[]{false,true}) {
+            Tuning t = new Tuning();
+            t.desktopPad = true;
+            t.systemPointerAcceleration = true;
+            Recorder rec = new Recorder();
+            Touchpad pad = new Touchpad(t, new FakeScheduler(), rec);
+            Touches e = new Touches();
+            pad.onTouch(e.set(Touches.DOWN,0,0).pointer(0,0,0));
+            pad.onTouch(e.set(Touches.POINTER_DOWN,1,10).pointer(0,0,0).pointer(1,30,0));
+            pad.onTouch(e.set(Touches.POINTER_DOWN,2,20).pointer(0,0,0).pointer(1,30,0).pointer(2,60,0));
+            pad.onTouch(e.set(Touches.MOVE,0,350).pointer(0,12,0).pointer(1,42,0).pointer(2,72,0));
+            pad.onTouch(e.set(Touches.MOVE,0,380).pointer(0,20,0).pointer(1,50,0).pointer(2,80,0));
+            if (!cancel) pad.onTouch(e.set(Touches.POINTER_UP,2,400).pointer(0,20,0).pointer(1,50,0).pointer(2,80,0));
+            pad.cancel();
+            assertEquals(java.util.Arrays.asList("button 1 down","move 8 0","button 1 up"),rec.raw);
+        }
+    }
+
+    @Test public void desktopDragStartsAtTheRestingCursor() {
+        Tuning t = new Tuning();
+        t.desktopPad = true;
+        FakeScheduler clock = new FakeScheduler();
+        Recorder rec = new Recorder();
+        Touchpad pad = new Touchpad(t, clock, rec);
+        Touches e = new Touches();
+        pad.onTouch(e.set(Touches.DOWN, 0, 0).pointer(0, 100, 100));
+        clock.advance(t.longPressMs);
+        pad.onTouch(e.set(Touches.MOVE, 0, 650).pointer(0, 114, 100));
+        assertEquals(0, rec.moveX);
+        assertEquals("button " + Input.LEFT + " down", rec.raw.get(0));
+        assertEquals(1, rec.feedback.size());
+        pad.onTouch(e.set(Touches.MOVE, 0, 675).pointer(0, 117, 100));
+        assertTrue(rec.moveX > 0 && rec.moveX <= 4);
+        pad.cancel();
+        assertEquals("button " + Input.LEFT + " up", rec.raw.get(rec.raw.size() - 1));
+    }
+
+    @Test public void desktopSlowSlideAfterTapNeverArmsDrag() {
+        Tuning t = new Tuning();
+        t.desktopPad = true;
+        FakeScheduler clock = new FakeScheduler();
+        Recorder rec = new Recorder();
+        Touchpad pad = new Touchpad(t, clock, rec);
+        Touches e = new Touches();
+        pad.onTouch(e.set(Touches.DOWN, 0, 0).pointer(0, 0, 0));
+        pad.onTouch(e.set(Touches.UP, 0, 40).pointer(0, 0, 0));
+        rec.feedback.clear();
+        rec.raw.clear();
+        pad.onTouch(e.set(Touches.DOWN, 0, 90).pointer(0, 0, 0));
+        pad.onTouch(e.set(Touches.MOVE, 0, 150).pointer(0, 3, 0));
+        clock.advance(900);
+        pad.onTouch(e.set(Touches.UP, 0, 910).pointer(0, 3, 0));
+        assertTrue(rec.feedback.isEmpty());
+        assertEquals(java.util.Collections.singletonList("move"), rec.summary());
+    }
+
     @Test public void gainFollowsPace() {
         // 10 dp per event: gain 1.3 + 0.9 = 2.2, in pixels of a density 2 screen: 44 per event
         assertEquals(88, slide(2, 1, 10, 2).moveX);

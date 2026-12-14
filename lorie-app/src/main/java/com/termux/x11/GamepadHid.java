@@ -49,6 +49,14 @@ final class GamepadHid {
     });
     /** On the thread only. Null while there is no device. */
     private FileOutputStream out;
+    private final String devicePath;
+
+    GamepadHid() { this("/dev/uhid"); }
+
+    GamepadHid(String devicePath) {
+        this.devicePath = devicePath;
+    }
+
     private final ByteBuffer report = ByteBuffer.allocate(4 + 2 + REPORT_SIZE).order(ByteOrder.LITTLE_ENDIAN);
     private int buttons, hat = HAT_NONE, lx, ly, rx, ry, lt, rt;
     private boolean closed;
@@ -133,7 +141,7 @@ final class GamepadHid {
         FileOutputStream f = null;
         try {
             // Write only: hid-generic asks the device nothing
-            f = new FileOutputStream("/dev/uhid");
+            f = new FileOutputStream(devicePath);
             ByteBuffer b = ByteBuffer.allocate(EVENT_SIZE).order(ByteOrder.LITTLE_ENDIAN);
             b.putInt(UHID_CREATE2);
             string(b, NAME, 128);

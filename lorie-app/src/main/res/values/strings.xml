@@ -626,6 +626,7 @@
     <string name="xd_screen_guessed">The external screen is taken as a %1$s and text sized for it. You can change it in Settings, Display.</string>
     <string name="xd_screen_ask_title">What is this screen?</string>
     <string name="xd_screen_ask_note">XDesk sizes text for how far away it is seen. You can change it later in Settings, Display.</string>
+    <string name="xd_gamepad_unavailable">Android did not detect the gamepad. Check XDesk activation and reopen the gamepad.</string>
     <string name="xd_gamepad_short">Gamepad</string>
     <string name="xd_gamepad">Gamepad: the phone as a game controller for the app on the external display</string>
     <string name="xd_pad_standard">Standard</string>

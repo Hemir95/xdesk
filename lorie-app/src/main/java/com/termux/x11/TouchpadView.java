@@ -27,11 +27,22 @@ final class TouchpadView extends View {
     private final Touchpad pad;
     private final Touches touches = new Touches();
     private boolean used;
+    private long lastSampleAt;
+    private final long normalLongPress;
+
+    void setDesktop(boolean desktop, boolean mac) {
+        if (tuning.desktopPad == desktop && tuning.macTracking == mac) return;
+        pad.cancel();
+        tuning.desktopPad = desktop;
+        tuning.macTracking = mac;
+        tuning.longPressMs = desktop ? Math.max(600, normalLongPress) : normalLongPress;
+    }
 
     TouchpadView(Context c, final GestureOutput output) {
         super(c);
         density = c.getResources().getDisplayMetrics().density;
         tuning = MotionTouches.tuning(this);
+        normalLongPress = tuning.longPressMs;
         // Vibrations are the view's, the rest goes on as it is
         pad = new Touchpad(tuning, MotionTouches.scheduler(this), new GestureOutput() {
             @Override public void move(int dx, int dy) { output.move(dx, dy); }
@@ -84,7 +95,19 @@ final class TouchpadView extends View {
             used = true;
             invalidate();
         }
+        // Preserve the time between samples when Android batches moves.
+        if (tuning.macTracking && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+            for (int i = 0; i < e.getHistorySize(); i++) {
+                long time = e.getHistoricalEventTime(i);
+                if (time > lastSampleAt && time < e.getEventTime()) {
+                    pad.onTouch(MotionTouches.fill(touches, e, i));
+                    lastSampleAt = time;
+                }
+            }
+            if (e.getEventTime() <= lastSampleAt) return true;
+        }
         pad.onTouch(MotionTouches.fill(touches, e));
+        lastSampleAt = e.getEventTime();
         return true;
     }
 

@@ -5,6 +5,8 @@
  */
 package com.termux.x11;
 
+import static io.github.n2ray.xdesk.input.TextEdits.*;
+
 import android.content.Context;
 import android.text.Editable;
 import android.text.InputType;
@@ -33,10 +35,7 @@ import com.termux.x11.mac.RemoteTextState;
 final class TextBridge {
     private static final String TAG = "XDesk";
 
-    interface Out {
-        void text(String s);
-        /** A key pressed and let go (Linux key code): Backspace, Enter, Tab, Esc, arrows. */
-        void tapKey(int scan);
+    interface Out extends io.github.n2ray.xdesk.input.TextEdits.Out {
         /** Whatever text and keys go to now. A different one starts afresh. */
         Object target();
         /** A modifier is latched on XDesk's key row: a letter is a shortcut now, sent at once, never composed. */
@@ -49,10 +48,6 @@ final class TextBridge {
          */
         default boolean physicalKey(KeyEvent e) { return false; }
     }
-
-    private static final int SCAN_ESC = 1, SCAN_BACKSPACE = 14, SCAN_TAB = 15, SCAN_ENTER = 28, SCAN_UP = 103,
-        SCAN_LEFT = 105, SCAN_RIGHT = 106, SCAN_DOWN = 108, SCAN_HOME = 102, SCAN_END = 107, SCAN_PAGE_UP = 104,
-        SCAN_PAGE_DOWN = 109, SCAN_DELETE = 111;
 
     private final View view;
     private final Out out;
@@ -242,20 +237,7 @@ final class TextBridge {
 
     /** New text for the target. A line break or a tab in it is the key: targets type those reliably only as keys. */
     private void emit(String t) {
-        int from = 0;
-        for (int i = 0; i < t.length(); i++) {
-            char c = t.charAt(i);
-            if (c != '\n' && c != '\r' && c != '\t') continue;
-            if (i > from) out.text(t.substring(from, i));
-            if (c == '\t') out.tapKey(SCAN_TAB);
-            else if (c == '\r' || i == 0 || t.charAt(i - 1) != '\r') out.tapKey(SCAN_ENTER);
-            from = i + 1;
-        }
-        if (from == 0) {
-            if (!t.isEmpty()) out.text(t);
-        } else if (from < t.length()) {
-            out.text(t.substring(from));
-        }
+        io.github.n2ray.xdesk.input.TextEdits.emit(t, out);
     }
 
     private void backspaces(int n) {

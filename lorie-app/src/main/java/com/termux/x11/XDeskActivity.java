@@ -754,6 +754,11 @@ public class XDeskActivity extends Activity {
         }
         @Override public void onAppStarted() {
             attachApp();
+            // A reconnected injector owns a fresh UHID device.
+            if (gamepadShown) {
+                gamepadView.releaseAll();
+                openGamepadDevice();
+            }
             // Physical keys and mouse belong to the external screen (the phone's is worked by finger): every app starts
             // with them, whatever was switched for the one before (INPUT.md §12). Ctrl+Alt+M still gives them back.
             if (externalDisplay() != null && hasExternalInput()) apps.setForwarding(true);
@@ -1493,6 +1498,12 @@ public class XDeskActivity extends Activity {
 
     private final InputManager.InputDeviceListener deviceListener = new InputManager.InputDeviceListener() {
         @Override public void onInputDeviceAdded(int id) {
+            InputDevice added = inputs.getInputDevice(id);
+            if (added != null && GamepadHid.NAME.equals(added.getName())) {
+                // UHID registration can finish after the first focus request and after rotation.
+                if (gamepadShown && resumed && phonePassive) refocusExternal();
+                return;
+            }
             applyDefaultPage();
             updateCapture();
             applyKeysButton();
@@ -1503,9 +1514,12 @@ public class XDeskActivity extends Activity {
         }
         @Override public void onInputDeviceRemoved(int id) {
             // A key or button held on a keyboard or mouse that went away would stay down on the target (§2 cancel)
-            keysIn.cancel();
+            // Exclusive capture releases only the removed keyboard's keys via CapturedKeys.
+            if (capturedKeys == null) {
+                keysIn.cancel();
+                heldModifiers.clear();
+            }
             mouseIn.cancel();
-            heldModifiers.clear();
             if (keyView != null) keyView.clearMouse();
             // The last keyboard or mouse went: their button goes too, and they belong to the display again, or a
             // 键鼠在本机 left behind would keep the home Launchpad away with no button to undo it
@@ -1571,7 +1585,7 @@ public class XDeskActivity extends Activity {
             // Not from the phone's list worked by finger alone. With a keyboard or mouse on the phone the list is the
             // phone's page while the content runs (showOpened), and those need this window's focus to reach the content
             boolean list = launcherShown() && !(externalDisplay() != null && hasExternalInput() && !phoneTyping());
-            if (contentKey == null || !activityStarted || !phoneForwards() || list || SwitcherOverlay.isShown()) return;
+            if (gamepadShown || contentKey == null || !activityStarted || !phoneForwards() || list || SwitcherOverlay.isShown()) return;
             if (!hasWindowFocus()) {
                 Log.d(TAG, "focus: taking it back from the content's screen");
                 try {
@@ -1922,6 +1936,7 @@ public class XDeskActivity extends Activity {
         displays.unregisterDisplayListener(displayListener);
         SplitStageActivity.observe(null);  // the stage, if it outlives this window, gets along without it
         CarActivity.setListener(null);
+        ui.removeCallbacks(checkGamepad);
         inputs.unregisterInputDeviceListener(deviceListener);
         ui.removeCallbacksAndMessages(null);
         session.setListener(null);
@@ -2639,6 +2654,7 @@ public class XDeskActivity extends Activity {
         // The list and the grid each have a portrait and a landscape layout (ConsoleListLand.dc.html): built anew
         rebuildChooser();
         rebuildLaunchpad();
+        if (gamepadShown && phonePassive) refocusExternal();
         applyImmersive();
     }
 
@@ -2838,7 +2854,7 @@ public class XDeskActivity extends Activity {
         // needs no focus either: with it the keyboard would type into the phone, not into the app. Until its search
         // line is touched
         boolean list = launcherShown();
-        boolean listNeedsFocus = list && !(launcherIsDefault() && !chooserTyping);
+        boolean listNeedsFocus = !gamepadShown && list && !(launcherIsDefault() && !chooserTyping);
         // An app session whose display was unplugged has nowhere to send the keys: the phone takes them (and focus) back
         boolean passive = (apps.isActive() && apps.hasDisplay() || (desktopTaken && session.isActive())) && !listNeedsFocus
             && setupScreen.getVisibility() != View.VISIBLE;
@@ -2989,7 +3005,7 @@ public class XDeskActivity extends Activity {
         applyFullscreenCorners();
         // GAMEPAD.md: only for an Android app on the external display; the app it is for picks the layout
         gamepadBtn.setVisibility(app ? View.VISIBLE : View.GONE);
-        if (gamepadShown && !app) hideGamepad();
+        if (gamepadShown && (!app || !apps.hasDisplay())) hideGamepad();
         if (gamepadShown) {
             AppCatalog.App a = apps.app();
             gamepadView.setPackage(a != null ? a.packageName : null);
@@ -3004,6 +3020,10 @@ public class XDeskActivity extends Activity {
     private void applyInputMode() {
         // INPUT.md §4 through the Router: the phone's screen is a blind surface, a tablet receiver a looked-at one
         boolean touch = router.likeTablet(Router.BLIND);
+        io.github.n2ray.xdesk.input.Caps caps = padIn.caps();
+        touchpad.setDesktop(caps != null && caps.scope == io.github.n2ray.xdesk.input.Caps.DESKTOP,
+                caps != null && caps.macKeys);
+        if (touch) touchpad.cancel();
         if (wireless != null) wireless.setTouchMode(router.likeTablet(Router.LOOK));
         if (!touch) directTouch.cancel();
         directTouch.setVisibility(touch ? View.VISIBLE : View.GONE);
@@ -3444,6 +3464,26 @@ public class XDeskActivity extends Activity {
         }
     };
 
+    private final Runnable checkGamepad = () -> {
+        if (!gamepadShown || !resumed || !apps.hasDisplay()) return;
+        for (int id : inputs.getInputDeviceIds()) {
+            InputDevice device = inputs.getInputDevice(id);
+            if (device != null && GamepadHid.NAME.equals(device.getName())
+                    && device.supportsSource(InputDevice.SOURCE_GAMEPAD)
+                    && device.supportsSource(InputDevice.SOURCE_JOYSTICK)) {
+                if (phonePassive) refocusExternal();
+                return;
+            }
+        }
+        Toast.makeText(this, R.string.xd_gamepad_unavailable, Toast.LENGTH_LONG).show();
+    };
+
+    private void openGamepadDevice() {
+        apps.gamepadOpen();
+        ui.removeCallbacks(checkGamepad);
+        ui.postDelayed(checkGamepad, 1500);
+    }
+
     private void showGamepad() {
         if (gamepadShown || !apps.isActive()) return;
         if (gamepadView == null) gamepadView = new GamepadView(this, gamepadHost);
@@ -3451,7 +3491,10 @@ public class XDeskActivity extends Activity {
         gamepadView.setPackage(a != null ? a.packageName : null);
         if (gamepadView.getParent() == null) screens.addView(gamepadView, new FrameLayout.LayoutParams(-1, -1));
         gamepadShown = true;
-        apps.gamepadOpen();
+        chooserTyping = false;
+        ui.removeCallbacks(searchFocus);
+        ime.hideSoftInputFromWindow(screens.getWindowToken(), 0);
+        openGamepadDevice();
         // The window must stay one that touches do not take focus to (GAMEPAD.md §3); the keys go to the game
         updatePhoneFocus();
         if (phonePassive) refocusExternal();
@@ -3462,9 +3505,11 @@ public class XDeskActivity extends Activity {
     private void hideGamepad() {
         if (!gamepadShown) return;
         gamepadShown = false;
+        ui.removeCallbacks(checkGamepad);
         gamepadView.releaseAll();
         apps.gamepadEnd();
         screens.removeView(gamepadView);
+        updatePhoneFocus();
         applyOrientation();
         applyImmersive();
     }
@@ -4921,6 +4966,8 @@ public class XDeskActivity extends Activity {
         capturedDesktop = next;
         capturedKeys = next == null ? null : new IMacKeyboard.Stub() {
             private final java.util.HashSet<Integer> modifiers = new java.util.HashSet<>();
+            // Keep the original device for the matching release, even after hot-unplug.
+            private final java.util.HashMap<Integer, InputDevice> pressed = new java.util.HashMap<>();
             private final java.util.HashSet<Integer> shortcutKeys = new java.util.HashSet<>();
             @Override public void reset() { ui.post(() -> {
                 if (capturedKeys != this) return;
@@ -4928,14 +4975,21 @@ public class XDeskActivity extends Activity {
                 if (next instanceof ScreenShareInput) ((ScreenShareInput) next).releaseAll();
                 modifiers.clear();
                 shortcutKeys.clear();
+                pressed.clear();
                 heldModifiers.clear();
             }); }
             @Override public void key(String device, int scan, int value) { ui.post(() -> {
                 if (capturedKeys != this) return;
-                InputDevice keyboard = null;
-                for (int id : InputDevice.getDeviceIds()) {
-                    InputDevice d = InputDevice.getDevice(id);
-                    if (d != null && d.isExternal() && device.equals(d.getName())) { keyboard = d; break; }
+                InputDevice keyboard = value == 0 ? pressed.remove(scan) : pressed.get(scan);
+                if (keyboard == null && value == 1) {
+                    for (int id : InputDevice.getDeviceIds()) {
+                        InputDevice d = InputDevice.getDevice(id);
+                        if (d != null && d.isExternal() && device.equals(d.getName())) {
+                            keyboard = d;
+                            pressed.put(scan, d);
+                            break;
+                        }
+                    }
                 }
                 if (keyboard == null) return;
                 if (InputInjector.metaOf(scan) != 0) {
@@ -4960,7 +5014,10 @@ public class XDeskActivity extends Activity {
                     shortcutKeys.add(scan);
                 }
                 boolean shortcut = value == 0 ? shortcutKeys.remove(scan) : shortcutKeys.contains(scan);
-                if (shortcut || (linuxDesktop && desktopTaken)) physicalKey(event, false);
+                // Android may already have removed the device. Neither the IME nor physicalKey
+                // can identify such an event, but the router still owns its original press.
+                if (value == 0 && event.getDevice() == null) releaseHeld(event);
+                else if (shortcut || (linuxDesktop && desktopTaken)) physicalKey(event, false);
                 else getWindow().injectInputEvent(event);
             }); }
         };
@@ -7183,6 +7240,12 @@ public class XDeskActivity extends Activity {
     private void refocusSelf() {
         ui.postDelayed(new Runnable() {
             @Override public void run() {
+                // A delayed launch callback can run after the user opened the pad. Bringing
+                // the phone to the front here also exits game passthrough via phoneTouched().
+                if (gamepadShown && apps.isActive() && apps.hasDisplay()) {
+                    if (resumed && phonePassive) refocusExternal();
+                    return;
+                }
                 Intent self = new Intent(XDeskActivity.this, XDeskActivity.class);
                 self.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
                 startActivity(self);

@@ -15,7 +15,8 @@ import java.util.HashMap;
  */
 final class ScreenShareInput implements InputSink {
     private final String hostId;
-    private int x = -1, y = -1, buttons;
+    private int x, y, buttons;
+    private final io.github.n2ray.xdesk.input.SharePointer position = new io.github.n2ray.xdesk.input.SharePointer();
     /** Linux key code -> the keysym sent down for it, to let go of the same one. */
     private final HashMap<Integer, Integer> down = new HashMap<>();
 
@@ -27,10 +28,8 @@ final class ScreenShareInput implements InputSink {
     private ScreenShareSession session() {
         ScreenShareSession s = ScreenShareSession.current();
         if (s == null || !s.host.id.equals(hostId)) return null;
-        if (x < 0) {
-            x = s.width / 2;
-            y = s.height / 2;
-        }
+        x = position.pixelX(s.width);
+        y = position.pixelY(s.height);
         return s;
     }
 
@@ -44,34 +43,19 @@ final class ScreenShareInput implements InputSink {
         com.termux.x11.screenshare.ScreenShareActivity.pointerAt(hostId, x, y);
     }
 
-    /** Fractions of a frame-buffer pixel left over from the moves (a screen pixel is less than one at 适度放大). */
-    private float restX, restY;
-
-    /**
-     * The touchpad's moves are screen pixels: the frame buffer may be smaller than the screen (适度放大, or a limit),
-     * so they are scaled to it and the pointer goes as fast on the screen at every 桌面缩放.
-     */
     @Override public void move(int dx, int dy) {
         ScreenShareSession s = session();
         if (s == null) return;
-        float k = s.sizing.screenW > 0 ? (float) s.width / s.sizing.screenW : 1f;
-        restX += dx * k;
-        restY += dy * k;
-        int mx = Math.round(restX), my = Math.round(restY);
-        restX -= mx;
-        restY -= my;
-        x = Math.max(0, Math.min(s.width - 1, x + mx));
-        y = Math.max(0, Math.min(s.height - 1, y + my));
-        s.pointer(buttons, x, y);
+        position.move(dx, dy, s.sizing.screenW > 0 ? s.sizing.screenW : s.width,
+                s.sizing.screenH > 0 ? s.sizing.screenH : s.height);
+        send();
         shown();
     }
 
     @Override public void moveToFraction(float fx, float fy) {
-        ScreenShareSession s = session();
-        if (s == null) return;
-        x = Math.max(0, Math.min(s.width - 1, Math.round(fx * s.width)));
-        y = Math.max(0, Math.min(s.height - 1, Math.round(fy * s.height)));
-        s.pointer(buttons, x, y);
+        if (session() == null) return;
+        position.place(fx, fy);
+        send();
         shown();
     }
 
@@ -124,18 +108,15 @@ final class ScreenShareInput implements InputSink {
 
     // A wheel button pulse arrives in AppKit as one precise scrolling point.
     private static final int POINTS_PER_NOTCH = 36;
-    private final io.github.n2ray.xdesk.input.WheelSteps wheelPoints = new io.github.n2ray.xdesk.input.WheelSteps();
+    private final io.github.n2ray.xdesk.input.WheelPoints wheelPoints = new io.github.n2ray.xdesk.input.WheelPoints(POINTS_PER_NOTCH);
 
     @Override public boolean scrollFine(float dy, float dx, int phase) {
-        if (phase != io.github.n2ray.xdesk.input.Input.WHEEL) return false;
-        if (wheelPoints.add(dx * POINTS_PER_NOTCH, dy * POINTS_PER_NOTCH))
-            scrollPoints(wheelPoints.y(), wheelPoints.x());
+        if (wheelPoints.add(dx, dy)) scrollPoints(wheelPoints.y(), wheelPoints.x());
         return true;
     }
 
-    // Touchpad gestures still use the router's whole-step fallback.
     @Override public void scroll(int dy, int dx) {
-        scrollPoints(dy * 3, dx * 3);
+        scrollFine(dy, dx, io.github.n2ray.xdesk.input.Input.WHEEL);
     }
 
     private void scrollPoints(int dy, int dx) {

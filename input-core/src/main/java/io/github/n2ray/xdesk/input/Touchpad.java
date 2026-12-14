@@ -22,7 +22,7 @@ package io.github.n2ray.xdesk.input;
  */
 public final class Touchpad {
     private static final int IDLE = 0, ONE = 1, CURSOR = 2, LONG_ARMED = 3, TAP_ARMED = 4, DRAG = 5, TWO = 6, SCROLL = 7,
-        PINCH = 8, MULTI = 9, SWITCHING = 10, DONE = 11;
+        PINCH = 8, MULTI = 9, SWITCHING = 10, DONE = 11, THREE_DRAG = 12;
     /** Sideways travel of three fingers that starts app switching, and each further step. */
     private static final float SWITCH_START_DP = 40, SWITCH_STEP_DP = 80;
     /** Span change that makes two fingers a pinch, and the ratio of one zoom step. */
@@ -54,7 +54,10 @@ public final class Touchpad {
 
     private int state = IDLE;
     private int maxFingers, fingers;
+    private long previousMoveAt;
+    private float trackingSpeed; // dp/ms, smoothed across one stroke
     private long downAt, lastTapUp = Long.MIN_VALUE / 2;
+    private float downX, downY;
     private float lastX, lastY, travelDp, armedTravelDp, pendingX, pendingY;
     private boolean rebase, gestured, scrolled;
     // Two fingers
@@ -64,6 +67,14 @@ public final class Touchpad {
     private float twoAX, twoAY, twoBX, twoBY;
     // App switching
     private float switchFromX;
+    private long threeRestAt = -1;
+    private float threeStartX, threeStartY;
+    private static final long THREE_DRAG_HOLD_MS = 300;
+
+    private void endThreeDrag() {
+        out.button(Input.LEFT, false);
+        state = DONE;
+    }
     // Momentum
     private boolean coasting;
     private long coastAt;
@@ -108,12 +119,16 @@ public final class Touchpad {
                 state = ONE;
                 fingers = maxFingers = 1;
                 downAt = t.time;
+                previousMoveAt = downAt;
+                trackingSpeed = 0;
                 travelDp = 0;
                 gestured = scrolled = false;
                 rest.clear();
                 setLast(t);
+                downX = lastX;
+                downY = lastY;
                 multi.down(t.id[0], t.x[0] / d, t.y[0] / d, t.time, false);
-                if (t.time - lastTapUp < tuning.doubleTapMs) {
+                if (!tuning.desktopPad && t.time - lastTapUp < tuning.doubleTapMs) {
                     state = TAP_ARMED;
                     pendingX = pendingY = 0;
                     armedTravelDp = 0;
@@ -128,11 +143,13 @@ public final class Touchpad {
                 onMove(t);
                 break;
             case Touches.POINTER_UP:
+                threeRestAt = -1;
+                if (state == THREE_DRAG) endThreeDrag();
                 feedMulti(t);
                 decided(multi.up(t.id[t.index], t.x[t.index] / d, t.y[t.index] / d, t.time));
                 fingers = t.count - 1;
                 if (state == SWITCHING) endSwitch();
-                if (state == SCROLL && fingers < 2) endScroll(true);
+                if (state == SCROLL && fingers < 2) endScroll(t);
                 if (state == PINCH && fingers < 2) state = DONE;
                 rebase = true;
                 break;
@@ -155,6 +172,8 @@ public final class Touchpad {
         float d = tuning.density;
         scheduler.cancel(longPress);
         stopMomentum();
+        threeRestAt = -1;
+        if (state == THREE_DRAG) endThreeDrag();
         fingers = t.count;
         if (fingers > maxFingers) maxFingers = fingers;
         boolean silenced = multi.down(t.id[t.index], t.x[t.index] / d, t.y[t.index] / d, t.time, state == DRAG);
@@ -181,6 +200,12 @@ public final class Touchpad {
         }
         if (before == SCROLL && state != SCROLL) emitScroll(Input.END, 0, 0);
         rebase = true;
+        if (tuning.desktopPad && state == MULTI && !multi.isDone() && fingers == 3) {
+            threeRestAt = t.time;
+            threeStartX = t.centroidX();
+            threeStartY = t.centroidY();
+            setLast(t);
+        }
     }
 
     private void feedMulti(Touches t) {
@@ -205,16 +230,26 @@ public final class Touchpad {
         lastX = x;
         lastY = y;
         float step = Math.abs(dx) + Math.abs(dy);
-        travelDp += step;
+        long interval = Math.max(1, t.time - previousMoveAt);
+        previousMoveAt = t.time;
+        if (tuning.desktopPad && state == ONE)
+            travelDp = Math.max(travelDp, (float) Math.hypot(x - downX, y - downY) / d);
+        else
+            travelDp += step;
         if (travelDp >= tuning.slopDp) scheduler.cancel(longPress);
         switch (state) {
             case ONE:
-                if (travelDp >= tuning.slopDp) state = CURSOR;
-                moveCursor(dx, dy);
+                if (tuning.desktopPad) {
+                    if (travelDp < 2) break;
+                    scheduler.cancel(longPress);
+                    state = CURSOR;
+                } else if (travelDp >= tuning.slopDp) state = CURSOR;
+                moveCursor(dx, dy, interval);
                 break;
             case CURSOR:
+            case THREE_DRAG:
             case DRAG:
-                moveCursor(dx, dy);
+                moveCursor(dx, dy, interval);
                 break;
             case LONG_ARMED:
             case TAP_ARMED:
@@ -222,11 +257,13 @@ public final class Touchpad {
                 armedTravelDp += step;
                 pendingX += dx;
                 pendingY += dy;
-                if (armedTravelDp >= tuning.slopDp) {
+                if ((tuning.desktopPad ? Math.hypot(pendingX, pendingY) : armedTravelDp) >= tuning.slopDp) {
                     state = DRAG;
                     out.button(Input.LEFT, true);
-                    out.feedback(Input.FEEDBACK_LONG_PRESS);
-                    moveCursor(pendingX, pendingY);
+                    if (!tuning.desktopPad) {
+                        out.feedback(Input.FEEDBACK_LONG_PRESS);
+                        moveCursor(pendingX, pendingY, interval);
+                    }
                 }
                 break;
             case TWO:
@@ -250,6 +287,18 @@ public final class Touchpad {
                 pinch(t);
                 break;
             case MULTI:
+                if (threeRestAt >= 0 && Math.hypot(x-threeStartX, y-threeStartY) >= d*tuning.slopDp) {
+                    boolean rested = t.time-threeRestAt >= THREE_DRAG_HOLD_MS;
+                    threeRestAt = -1;
+                    if (rested) {
+                        multi.finish();
+                        gestured = true;
+                        state = THREE_DRAG;
+                        out.button(Input.LEFT, true);
+                        out.feedback(Input.FEEDBACK_GESTURE);
+                        break;
+                    }
+                }
                 maybeSwitch();
                 break;
             case SWITCHING:
@@ -260,7 +309,33 @@ public final class Touchpad {
         }
     }
 
-    private void moveCursor(float dxDp, float dyDp) {
+    private void moveCursor(float dxDp, float dyDp, long interval) {
+        if (tuning.systemPointerAcceleration) {
+            // Relative HID counts at constant gain; Android owns the HDMI pointer curve.
+            if (rest.add(dxDp * tuning.pointerSpeed, dyDp * tuning.pointerSpeed)) out.move(rest.dx, rest.dy);
+            return;
+        }
+        if (tuning.macTracking) {
+            float x = dxDp * tuning.physicalX, y = dyDp * tuning.physicalY;
+            float gain = tuning.pointerSpeed * MacTracking.gain(Math.hypot(x, y) / interval);
+            if (rest.add(x * gain, y * gain)) out.move(rest.dx, rest.dy);
+            return;
+        }
+        if (tuning.desktopPad) {
+            // Gain in output counts per dp. Slow corrections stay precise on high-density phones.
+            float speed = (float) Math.hypot(dxDp, dyDp) / interval;
+            // Filter only the gain, so the pointer still responds to each movement immediately.
+            float weight = (float) -Math.expm1(-interval / 35.0);
+            trackingSpeed += weight * (speed - trackingSpeed);
+            // Leave headroom for the HDMI mouse seat's own acceleration.
+            float excess = Math.max(0f, trackingSpeed - 1f);
+            float fast = excess / (1f + excess);
+            // Squaring the fast portion keeps the slope continuous at the start of a flick.
+            float gain = tuning.pointerSpeed * (1f + 1.25f * trackingSpeed / (1f + trackingSpeed)
+                    - 0.15f * fast * fast);
+            if (rest.add(dxDp * gain, dyDp * gain)) out.move(rest.dx, rest.dy);
+            return;
+        }
         float gain = tuning.gain((float) Math.hypot(dxDp, dyDp)), d = tuning.density;
         // Moves are in pixels of the touched screen, as the touchpad has always sent them
         if (rest.add(dxDp * d * gain, dyDp * d * gain)) out.move(rest.dx, rest.dy);
@@ -393,18 +468,18 @@ public final class Touchpad {
         out.scroll(phase, dx, dy);
     }
 
-    private void endScroll(boolean withMomentum) {
+    private void endScroll(Touches release) {
         emitScroll(Input.END, 0, 0);
         state = DONE;
-        if (!withMomentum) return;
-        velocity.compute();
+        if (tuning.macTracking) velocity.atRelease(release.time, release.centroidX(), release.centroidY());
+        else velocity.compute();
         float d = tuning.density;
         // The coast keeps to the axis the scroll was held to
-        if (!momentum.start(axisLock.freeX() ? velocity.x() : 0, axisLock.freeY() ? velocity.y() : 0, d)) return;
+        if (!momentum.start(axisLock.freeX() ? velocity.x() : 0, axisLock.freeY() ? velocity.y() : 0, d, tuning.macTracking)) return;
         coasting = true;
         coastAt = scheduler.now();
         emitScroll(Input.MOMENTUM_BEGIN, 0, 0);
-        coastScroll(Input.MOMENTUM, momentum.firstX(), momentum.firstY());
+        if (!tuning.macTracking) coastScroll(Input.MOMENTUM, momentum.firstX(), momentum.firstY());
         scheduler.post(coast, MOMENTUM_FRAME_MS);
     }
 
@@ -485,6 +560,7 @@ public final class Touchpad {
 
     private void lifted(Touches t) {
         switch (state) {
+            case THREE_DRAG:
             case DRAG:
                 out.button(Input.LEFT, false);
                 lastTapUp = Long.MIN_VALUE / 2;
@@ -503,7 +579,7 @@ public final class Touchpad {
                 endSwitch();
                 break;
             case SCROLL:
-                endScroll(true);
+                endScroll(t);
                 break;
             default:
                 tap(t);
@@ -515,6 +591,7 @@ public final class Touchpad {
 
     private void tap(Touches t) {
         lastTapUp = Long.MIN_VALUE / 2;
+        if (tuning.desktopPad && state == CURSOR) return;
         if (gestured || scrolled || travelDp >= tuning.slopDp || t.time - downAt >= tuning.longPressMs) return;
         int button = maxFingers == 1 ? Input.LEFT : maxFingers == 2 ? Input.RIGHT : maxFingers == 3 ? Input.MIDDLE : 0;
         if (button == 0) return;
@@ -525,8 +602,9 @@ public final class Touchpad {
 
     /** The stroke cannot finish (§2 cancel): whatever it holds goes up, without a click. */
     public void cancel() {
+        threeRestAt = -1;
         scheduler.cancel(longPress);
-        if (state == DRAG) out.button(Input.LEFT, false);
+        if (state == DRAG || state == THREE_DRAG) out.button(Input.LEFT, false);
         else if (state == SCROLL) emitScroll(Input.END, 0, 0);
         else if (state == SWITCHING) out.action(Input.SWITCH_APP, 0);
         stopMomentum();

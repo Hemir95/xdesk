@@ -12,6 +12,8 @@ final class MacKeyboard extends Thread {
     private final IMacKeyboard target;
     private final HashMap<String, Integer> devices = new HashMap<>();
     private final HashMap<Integer, String> names = new HashMap<>();
+    private final io.github.n2ray.xdesk.input.CapturedKeys held = new io.github.n2ray.xdesk.input.CapturedKeys();
+    private final java.util.HashSet<Integer> dropped = new java.util.HashSet<>();
     private volatile boolean active = true;
 
     MacKeyboard(IMacKeyboard target) {
@@ -42,10 +44,17 @@ final class MacKeyboard extends Thread {
         }
     }
 
+    private void sendKey(int fd, int scan, int value) throws RemoteException {
+        String origin = held.update(fd, names.get(fd), scan, value);
+        if (origin != null) target.key(origin, scan, value);
+    }
+
     @Override public void run() {
         int[] events = new int[256 * Evdev.STRIDE];
         long nextScan = 0;
+        int watch = -1;
         try {
+            watch = Evdev.watchDevices();
             while (active) {
                 long now = SystemClock.uptimeMillis();
                 if (now >= nextScan) {
@@ -55,25 +64,45 @@ final class MacKeyboard extends Thread {
                 Integer[] open = devices.values().toArray(new Integer[0]);
                 int[] fds = new int[open.length];
                 for (int i = 0; i < open.length; i++) fds[i] = open[i];
-                int count = Evdev.poll(fds, fds.length, events, 100);
+                int count = Evdev.poll(fds, fds.length, events, 100, watch);
                 if (count < 0) break;
                 for (int i = 0; active && i < count; i++) {
-                    int offset = i * Evdev.STRIDE, fd = fds[events[offset]];
+                    int offset = i * Evdev.STRIDE;
+                    if (events[offset + 1] == Evdev.DEVICES_CHANGED) { nextScan = 0; continue; }
+                    int fd = fds[events[offset]];
                     int type = events[offset + 1], code = events[offset + 2];
-                    if (type == Evdev.GONE || type == Evdev.EV_SYN && code == 3) {
+                    if (!names.containsKey(fd)) continue;
+                    if (type == Evdev.GONE) {
                         devices.values().remove(fd);
-                        names.remove(fd);
                         Evdev.close(fd);
-                        target.reset();
-                        break;
+                        for (int scan : held.heldBy(fd)) sendKey(fd, scan, 0);
+                        dropped.remove(fd);
+                        names.remove(fd);
+                        nextScan = 0;
+                        continue;
                     }
-                    if (type == Evdev.EV_KEY) target.key(names.get(fd), code, events[offset + 3]);
+                    if (type == Evdev.EV_SYN && code == 3) dropped.add(fd); // SYN_DROPPED
+                    if (dropped.contains(fd)) {
+                        if (type == Evdev.EV_SYN && code == 0) { // first complete SYN_REPORT
+                            int[] down = Evdev.pressedKeys(fd);
+                            // An unreadable node cannot safely keep keys held. Its next report or removal recovers it.
+                            for (int scan : held.heldBy(fd)) {
+                                if (down == null || java.util.Arrays.binarySearch(down, scan) < 0) sendKey(fd, scan, 0);
+                            }
+                            if (down != null) for (int scan : down) sendKey(fd, scan, 1);
+                            dropped.remove(fd);
+                        }
+                        continue;
+                    }
+                    if (type == Evdev.EV_KEY) sendKey(fd, code, events[offset + 3]);
                 }
             }
         } catch (RemoteException | LinkageError e) {
             Log.w("XDeskInjector", "Mac keyboard capture ended", e);
         } finally {
+            Evdev.close(watch);
             for (int fd : devices.values()) Evdev.close(fd);
+            try { target.reset(); } catch (RemoteException ignored) { }
         }
     }
 }

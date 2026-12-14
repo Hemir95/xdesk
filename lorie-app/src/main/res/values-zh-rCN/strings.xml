@@ -602,6 +602,7 @@
     <string name="xd_screen_guessed">外屏按「%1$s」调好了字的大小。可以在 设置 → 外屏 里改。</string>
     <string name="xd_screen_ask_title">这块屏是什么？</string>
     <string name="xd_screen_ask_note">XDesk 按观看距离决定字的大小。之后可以在 设置 → 外屏 里改。</string>
+    <string name="xd_gamepad_unavailable">安卓未识别虚拟手柄，请检查 XDesk 激活状态后重新打开手柄。</string>
     <string name="xd_gamepad_short">手柄</string>
     <string name="xd_gamepad">手柄：手机当外接屏上应用的游戏手柄</string>
     <string name="xd_pad_standard">标准</string>

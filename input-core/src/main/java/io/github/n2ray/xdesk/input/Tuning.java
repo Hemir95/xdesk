@@ -20,6 +20,12 @@ public final class Tuning {
     public float slopDp = SLOP_DP;
     /** The pointer speed setting, 1 by default. */
     public float pointerSpeed = 1;
+    /** Desktop pad reports logical movement; Android may accelerate the virtual mouse again. */
+    public boolean desktopPad;
+    public boolean systemPointerAcceleration;
+    public boolean macTracking;
+    /** Convert a logical Android dp to 1/160 physical inch, separately for each display axis. */
+    public float physicalX = 1, physicalY = 1;
     /** Finger travel per wheel step: shorter is faster scrolling. */
     public float scrollStepDp = SCROLL_STEP_DP;
     /** Content follows the fingers (§3.1). Off is the old wheel direction. */
