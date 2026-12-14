@@ -49,7 +49,7 @@ final class Session extends Thread implements Video.Listener {
     // There are no PINGs before OK; this long for the user to type the code
     private static final int CODE_TIMEOUT_MS = 120_000;
     private static final int PING_AFTER_MS = 2_000, LOST_AFTER_MS = 6_000;
-    private static final long KEY_FRAME_EVERY_MS = 1_000;
+    private static final long KEY_FRAME_EVERY_MS = 500;
 
     private final Receiver r;
     private final Socket socket;

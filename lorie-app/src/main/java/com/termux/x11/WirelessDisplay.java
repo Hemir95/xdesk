@@ -1774,14 +1774,14 @@ final class WirelessDisplay {
                 running = false;
                 break;
             }
-            if (keyFrameWanted && SystemClock.uptimeMillis() - lastSyncRequest >= 1000) {
+            if (keyFrameWanted && SystemClock.uptimeMillis() - lastSyncRequest >= 500) {
                 keyFrameWanted = false;
                 lastSyncRequest = SystemClock.uptimeMillis();
                 Bundle b = new Bundle();
                 b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
                 encoder.setParameters(b);
             }
-            int index = encoder.dequeueOutputBuffer(info, 100_000);
+            int index = encoder.dequeueOutputBuffer(info, 16_000);
             if (index < 0) continue;
             try {
                 if (info.size > 0) {

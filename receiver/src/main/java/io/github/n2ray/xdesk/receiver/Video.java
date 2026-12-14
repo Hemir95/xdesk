@@ -94,7 +94,7 @@ final class Video {
             }
             if (r != QUEUED) return behind();
             needKey = false;
-            output.received(pts);
+
             return false;
         } catch (IllegalStateException e) {
             // CodecException is one: the decoder is unusable, the next frame makes a new one
@@ -121,6 +121,8 @@ final class Video {
         }
         b.clear();
         b.put(data, 0, len);
+        // The output thread can finish a frame before queueInputBuffer returns.
+        if (flags == 0) output.received(pts);
         codec.queueInputBuffer(i, 0, len, pts, flags);
         return QUEUED;
     }
@@ -208,12 +210,21 @@ final class Video {
                 try {
                     int i = codec.dequeueOutputBuffer(info, 10_000);
                     if (i < 0) continue;
+                    Long t = received.remove(info.presentationTimeUs);
+                    // When behind, skip presentation only if a replacement is already decoded.
+                    // Never discard the last frame of an idle desktop or skip compressed references.
+                    for (int n = 0; shown && n < 4 && t != null && System.nanoTime() - t > 40_000_000L; n++) {
+                        int newer = codec.dequeueOutputBuffer(info, 0);
+                        if (newer < 0) break;
+                        codec.releaseOutputBuffer(i, false);
+                        i = newer;
+                        t = received.remove(info.presentationTimeUs);
+                    }
                     codec.releaseOutputBuffer(i, true);
                     if (!shown) {
                         shown = true;
                         listener.firstFrame();
                     }
-                    Long t = received.remove(info.presentationTimeUs);
                     long now = System.nanoTime();
                     if (t != null) {
                         long d = now - t;

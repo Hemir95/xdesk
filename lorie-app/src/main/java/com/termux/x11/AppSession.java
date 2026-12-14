@@ -54,7 +54,7 @@ final class AppSession {
     /** Shizuku's first version with user services. */
     private static final int SHIZUKU_MIN_VERSION = 10;
     private static final long BIND_TIMEOUT_MS = 15000;
-    private static final long TOUCH_CURSOR_HIDE_MS = 2000;
+    private static final long CURSOR_HIDE_MS = 2000;
     private static final long REBIND_DELAY_MS = 2000;
     private static final int WINDOWING_MODE_FULLSCREEN = 1;
 
@@ -328,7 +328,7 @@ final class AppSession {
     };
 
     private final Runnable cursorTimer = this::updateCursor;
-    private final Runnable cursorHide = this::hideTouchCursor;
+    private final Runnable cursorHide = this::hideCursorIfIdle;
 
     private final Runnable rebind = this::rebindInjector;
 
@@ -457,20 +457,22 @@ final class AppSession {
         return context.getString(id, args);
     }
 
-    private void hideTouchCursor() {
-        cursor.hide();
+    private void hideCursorIfIdle() { if (hideIdleCursor()) cursor.hide(); }
+
+    private boolean hideIdleCursor() {
+        return active && app != null && (touchModeFor(app) ||
+                (!alwaysShowCursor && display != null && display.getDisplayId() == WirelessDisplay.displayId()));
     }
 
-    /** 触控模式下光标不动一会就藏起来，下次移动再出现。 */
     private void scheduleCursorHide() {
         ui.removeCallbacks(cursorHide);
-        if (active && app != null && touchModeFor(app)) ui.postDelayed(cursorHide, TOUCH_CURSOR_HIDE_MS);
+        if (hideIdleCursor()) ui.postDelayed(cursorHide, CURSOR_HIDE_MS);
     }
 
     private void updateCursor() {
         boolean touch = active && app != null && touchModeFor(app);
         cursor.setTouchStyle(touch);
-        if (!touch) ui.removeCallbacks(cursorHide);  // 只有触控模式才会自己藏起来
+        if (!hideIdleCursor()) ui.removeCallbacks(cursorHide);
         long now = SystemClock.uptimeMillis();
         cursor.setFaint(!cursorPolicy.fullCursor(now));
         ui.removeCallbacks(cursorTimer);
@@ -733,6 +735,7 @@ final class AppSession {
         cursorPolicy.setAlwaysShow(alwaysShow);
         if (display != null) attachOverlays(display);
         updateCursor();
+        scheduleCursorHide();
         if (injector == null) audioRoute.setPending(true);
         Intent keepAlive = new Intent(context, DesktopService.class).putExtra(DesktopService.EXTRA_TITLE, text(R.string.xd_app_running_title, a.label));
         context.startForegroundService(keepAlive);
