@@ -39,6 +39,16 @@ public final class MacActivity extends Activity implements MacClient.View, Surfa
     private static final java.util.ArrayList<MacActivity> live = new java.util.ArrayList<>();
 
     /** The newest screen of this Mac that is not on its way out, or null. */
+    public static SurfaceView pictureFor(MacClient client) {
+        MacActivity a = of(client.mac().id);
+        return a != null && a.client == client ? a.picture : null;
+    }
+
+    public static void refreshCursor(MacClient client) {
+        MacActivity a = of(client.mac().id);
+        if (a != null && a.client == client) a.placeCursor(client.pointerX(), client.pointerY());
+    }
+
     private static MacActivity of(String macId) {
         for (int i = live.size() - 1; i >= 0; i--) {
             MacActivity a = live.get(i);
@@ -477,8 +487,7 @@ public final class MacActivity extends Activity implements MacClient.View, Surfa
         p.width = shapeW;
         p.height = shapeH;
         cursor.setLayoutParams(p);
-        cursor.setTranslationX(pointerLeft);
-        cursor.setTranslationY(pointerTop);
+        if (client != null) placeCursor(client.pointerX(), client.pointerY());
         cursor.setVisibility(pointerShown ? View.VISIBLE : View.GONE);
     }
 
@@ -490,8 +499,8 @@ public final class MacActivity extends Activity implements MacClient.View, Surfa
         // The layer is the picture's child: its place is the picture's own pixels
         if (layer != null) layer.move(pointerLeft - r[0], pointerTop - r[1]);
         else {
-            cursor.setTranslationX(pointerLeft);
-            cursor.setTranslationY(pointerTop);
+            cursor.setTranslationX(picture.getX() + x * r[2] * picture.getScaleX() - hotX);
+            cursor.setTranslationY(picture.getY() + y * r[3] * picture.getScaleY() - hotY);
         }
     }
 

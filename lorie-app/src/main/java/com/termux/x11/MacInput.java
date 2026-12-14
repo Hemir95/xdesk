@@ -48,6 +48,12 @@ final class MacInput implements InputSink {
         sourceMacKeyboard = mac;
     }
 
+    android.view.SurfaceView picture() {
+        return com.termux.x11.mac.MacActivity.pictureFor(client);
+    }
+
+    void refreshCursor() { com.termux.x11.mac.MacActivity.refreshCursor(client); }
+
     MacClient client() {
         return client;
     }

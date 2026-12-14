@@ -53,7 +53,7 @@ public class PictureTouchTest {
     private final FakeScheduler clock = new FakeScheduler();
     private final Tuning tuning = new Tuning();
     private final Mac mac = new Mac();
-    private final PictureTouch picture = new PictureTouch(tuning, clock, mac);
+    private PictureTouch picture = new PictureTouch(tuning, clock, mac);
 
     public PictureTouchTest() {
         // A 1000x500 picture (a Mac's frame buffer), the whole picture the touched surface
@@ -215,5 +215,72 @@ public class PictureTouchTest {
         assertTrue(points.add(0, -.25f));
         assertEquals(-9, points.y());
         assertFalse(points.add(0, -.001f));
+    }
+
+    @Test public void pinchKeepsTheCentroidAndTapUsesTheInverse() {
+        picture = new PictureTouch(tuning, clock, mac, true);
+        picture.bounds(1000, 500);
+        e(0, Touches.DOWN, 0, 200, 125);
+        e(10, Touches.POINTER_DOWN, 1, 200, 125, 300, 125);
+        e(20, Touches.MOVE, 0, 170, 140, 370, 140);
+        e(40, Touches.POINTER_UP, 1, 170, 140, 370, 140);
+        e(50, Touches.UP, 0, 170, 140);
+        assertEquals(2, picture.zoom(), 0);
+        assertEquals("", mac.summary());
+        e(80, Touches.DOWN, 0, 270, 140);
+        e(100, Touches.UP, 0, 270, 140);
+        assertEquals("move 0.25 0.25, click 1", mac.summary());
+    }
+
+    @Test public void zoomedPairPansWithoutScrollingAndClampsBothEdges() {
+        picture = new PictureTouch(tuning, clock, mac, true);
+        picture.bounds(1000, 500);
+        picture.transform(5, 500, 250, 500, 250);
+        assertEquals(2.5f, picture.zoom(), 0);
+        e(0, Touches.DOWN, 0, 200, 125);
+        e(10, Touches.POINTER_DOWN, 1, 200, 125, 300, 125);
+        e(20, Touches.MOVE, 0, 300, 225, 400, 225);
+        assertEquals(500f/999, picture.fractionX(600), .0001f);
+        assertEquals(250f/499, picture.fractionY(350), .0001f);
+        assertEquals("", mac.summary());
+        picture.transform(1, 0, 0, 5000, -5000);
+        assertEquals(0, picture.fractionX(0), 0);
+        assertEquals(1, picture.fractionY(499), 0);
+        picture.transform(.403f, 0, 0, 0, 0);
+        e(30, Touches.UP, 0, 300, 225);
+        assertEquals(1, picture.zoom(), 0);
+    }
+
+    @Test public void resizeEndsDragAndResetsScaleAndScrollGain() {
+        picture = new PictureTouch(tuning, clock, mac, true);
+        picture.bounds(1000, 500);
+        picture.transform(2, 0, 0, 0, 0);
+        picture.scroll(0, 56);
+        assertEquals(1, Math.abs(mac.scrollY), .001f);
+        e(0, Touches.DOWN, 0, 100, 100);
+        e(500, Touches.MOVE, 0, 300, 100);
+        assertTrue(mac.events.contains("press 1"));
+        picture.bounds(500, 1000);
+        assertEquals("release 1", mac.events.get(mac.events.size() - 1));
+        assertEquals(1, picture.zoom(), 0);
+        picture.reset();
+        assertEquals(1, java.util.Collections.frequency(mac.events, "release 1"));
+    }
+
+    @Test public void penDownIsImmediateAndSwitchingTargetReleasesOnlyTheOldSink() {
+        PictureTouch old = new PictureTouch(tuning, clock, mac, true);
+        old.bounds(1000, 500);
+        old.transform(2, 0, 0, 0, 0);
+        Touches pen = new Touches().set(Touches.DOWN, 0, 0).pointer(4, 500, 250);
+        pen.tool = Touches.TOOL_STYLUS;
+        old.onTouch(pen);
+        assertEquals("move 0.25 0.25, press 1", mac.summary());
+        old.reset();
+        Mac next = new Mac();
+        PictureTouch fresh = new PictureTouch(tuning, clock, next, true);
+        fresh.onTouch(pen.set(Touches.UP, 0, 20).pointer(4, 500, 250));
+        clock.advance(1000);
+        assertEquals("move 0.25 0.25, click 1", mac.summary());
+        assertEquals("", next.summary());
     }
 }

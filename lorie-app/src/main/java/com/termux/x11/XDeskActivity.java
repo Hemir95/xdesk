@@ -163,8 +163,11 @@ public class XDeskActivity extends Activity {
     private TextView keysNote;
     private Style.IconButton keysHandle;
     /** The two corners the full-screen touch area swaps by content kind; either may be null. */
-    private Style.IconButton fullscreenBackBtn, fullscreenKeyboardBtn;
+    private Style.IconButton fullscreenBackBtn, fullscreenKeyboardBtn, fullscreenModeBtn;
     private DirectTouchView directTouch;
+    private DesktopPreview preview;
+    private DesktopGestures.External externalGestures;
+    private boolean pictureMode;
     private boolean keysExpanded, keyboardOpen, phonePassive;
     /** 触控区铺满整个手机屏，系统栏隐藏。 */
     private boolean padFullscreen;
@@ -1791,6 +1794,7 @@ public class XDeskActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (preview != null) preview.resume(true);
         // Back in front: the idle timer starts again (onPause took it, and a dimmed window, away)
         bumpIdle();
         checkServerBuild();
@@ -1885,6 +1889,7 @@ public class XDeskActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        if (preview != null) preview.resume(false);
         // A timer left behind would dim the phone's window while another app is in front, and it would stay dim
         ui.removeCallbacks(dim);
         if (dimmed) setDimmed(false);
@@ -1895,6 +1900,7 @@ public class XDeskActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (externalGestures != null) externalGestures.close();
         if (MacLogin.host == loginHost) {
             MacLogin.close(true);
             MacLogin.host = null;
@@ -2221,7 +2227,7 @@ public class XDeskActivity extends Activity {
     private View buildRunningScreen() {
         boolean landscape = isLandscape();
         latches.clear();
-        fullscreenBackBtn = fullscreenKeyboardBtn = null;
+        fullscreenBackBtn = fullscreenKeyboardBtn = fullscreenModeBtn = null;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Style.BACKGROUND);
@@ -2369,6 +2375,11 @@ public class XDeskActivity extends Activity {
         fullscreenKeyboardBtn = addCornerIcon(full, R.drawable.xd_ic_keyboard, getString(R.string.xd_keyboard), Gravity.BOTTOM | Gravity.END, new Runnable() {
             @Override public void run() { toggleKeyboard(); }
         });
+        fullscreenModeBtn = addCornerIcon(full, R.drawable.xd_ic_touch, getString(R.string.xd_mode_touch),
+                Gravity.BOTTOM | Gravity.START, () -> {
+                    pictureMode = !pictureMode;
+                    updateStatus();
+                });
         applyFullscreenCorners();
         // 系统只认每条边最靠下的 200dp，手势条也排除不了。这里能拦多少算多少
         full.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
@@ -2379,6 +2390,11 @@ public class XDeskActivity extends Activity {
     /** The corners of the full-screen pad: Back for an Android app, the keyboard for everything else. */
     private void applyFullscreenCorners() {
         boolean app = apps.isActive();
+        if (fullscreenModeBtn != null) {
+            fullscreenModeBtn.setVisibility(desktopPicture() ? View.VISIBLE : View.GONE);
+            fullscreenModeBtn.setIcon(pictureMode ? R.drawable.xd_ic_pointer : R.drawable.xd_ic_touch);
+            fullscreenModeBtn.setContentDescription(getString(pictureMode ? R.string.xd_mode_mouse_short : R.string.xd_mode_touch));
+        }
         if (fullscreenBackBtn != null) fullscreenBackBtn.setVisibility(app ? View.VISIBLE : View.GONE);
         if (fullscreenKeyboardBtn != null) fullscreenKeyboardBtn.setVisibility(app ? View.GONE : View.VISIBLE);
     }
@@ -2404,7 +2420,7 @@ public class XDeskActivity extends Activity {
     /** 只有控制界面在最前面时才全屏，启动器和设置屏都要看得到系统栏。 */
     private void applyFullscreen() {
         updatePhoneFocus();
-        boolean running = (apps.isActive() && apps.isStarted()) || session.isActive();
+        boolean running = (apps.isActive() && apps.isStarted()) || session.isActive() || desktopPicture();
         boolean want = running && !launcherShown()
             && setupScreen.getVisibility() != View.VISIBLE && prefs.getBoolean(PREF_FULL_PAD, false);
         if (want == padFullscreen) return;
@@ -2456,7 +2472,8 @@ public class XDeskActivity extends Activity {
         touchBtn = new Style.IconButton(this, R.drawable.xd_ic_pointer, getString(R.string.xd_mode_mouse_short), Style.SURFACE);
         touchBtn.onTap(new Runnable() {
             @Override public void run() {
-                apps.toggleTouchMode();
+                if (desktopPicture()) pictureMode = !pictureMode;
+                else apps.toggleTouchMode();
                 updateStatus();
             }
         });
@@ -2617,6 +2634,9 @@ public class XDeskActivity extends Activity {
         });
         directTouch.setSpeed(prefs.getFloat(PREF_SPEED, 1f));
         frame.addView(directTouch, new FrameLayout.LayoutParams(-1, -1));
+        preview = new DesktopPreview(this, () -> client);
+        preview.resume(resumed && !dimmed);
+        frame.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         // 全屏是触控区自己的事，图标放在它的角上
         Style.IconButton enter = new Style.IconButton(this, R.drawable.xd_ic_fullscreen, "", Style.SURFACE_RAISED);
         enter.setAlpha(0.7f);
@@ -3000,7 +3020,11 @@ public class XDeskActivity extends Activity {
         backBtn.setVisibility(app ? View.VISIBLE : View.GONE);
         // 安卓应用要键盘时输入法自己会出来，也有自己的收起键。这个按钮只有桌面要用
         keyboardBtn.setVisibility(app ? View.GONE : View.VISIBLE);
-        touchBtn.setVisibility(apps.canUseTouchMode() ? View.VISIBLE : View.GONE);
+        touchBtn.setVisibility(apps.canUseTouchMode() || desktopPicture() ? View.VISIBLE : View.GONE);
+        if (desktopPicture()) {
+            touchBtn.setLabel(getString(pictureMode ? R.string.xd_mode_touch : R.string.xd_mode_mouse_short));
+            touchBtn.setIcon(pictureMode ? R.drawable.xd_ic_touch : R.drawable.xd_ic_pointer);
+        }
         touchBtn.setActive(false);
         applyFullscreenCorners();
         // GAMEPAD.md: only for an Android app on the external display; the app it is for picks the layout
@@ -3019,14 +3043,29 @@ public class XDeskActivity extends Activity {
      */
     private void applyInputMode() {
         // INPUT.md §4 through the Router: the phone's screen is a blind surface, a tablet receiver a looked-at one
-        boolean touch = router.likeTablet(Router.BLIND);
+        boolean showing = desktopPicture() && pictureMode;
+        boolean touch = showing || router.likeTablet(Router.BLIND);
+        boolean natural = prefs.getBoolean(PREF_NATURAL_SCROLL, true);
+        float speed = prefs.getFloat(PREF_SCROLL_SPEED, 1f);
+        preview.bind(showing ? client : null, natural, speed);
+        preview.setVisibility(showing ? View.VISIBLE : View.GONE);
+        android.view.SurfaceView surface = desktopPicture() ? DesktopGestures.surface(client) : null;
+        if (externalGestures != null && (externalGestures.view != surface || externalGestures.target != client)) {
+            externalGestures.close();
+            externalGestures = null;
+        }
+        if (surface != null) {
+            if (externalGestures == null) externalGestures = new DesktopGestures.External(surface, client);
+            externalGestures.tuning.naturalScroll = natural;
+            externalGestures.tuning.setScrollSpeed(speed);
+        }
         io.github.n2ray.xdesk.input.Caps caps = padIn.caps();
         touchpad.setDesktop(caps != null && caps.scope == io.github.n2ray.xdesk.input.Caps.DESKTOP,
                 caps != null && caps.macKeys);
         if (touch) touchpad.cancel();
         if (wireless != null) wireless.setTouchMode(router.likeTablet(Router.LOOK));
-        if (!touch) directTouch.cancel();
-        directTouch.setVisibility(touch ? View.VISIBLE : View.GONE);
+        if (!touch || showing) directTouch.cancel();
+        directTouch.setVisibility(touch && !showing ? View.VISIBLE : View.GONE);
         touchpad.setVisibility(touch ? View.GONE : View.VISIBLE);
         leftButton.setVisibility(touch ? View.GONE : View.VISIBLE);
         rightButton.setVisibility(touch ? View.GONE : View.VISIBLE);
@@ -3355,6 +3394,7 @@ public class XDeskActivity extends Activity {
     private void setDimmed(boolean d) {
         if (d) ui.removeCallbacks(dim);
         dimmed = d;
+        if (preview != null) preview.resume(resumed && !d);
         WindowManager.LayoutParams p = getWindow().getAttributes();
         p.screenBrightness = d ? DIM_BRIGHTNESS : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         getWindow().setAttributes(p);
@@ -5842,9 +5882,19 @@ public class XDeskActivity extends Activity {
      * the input to when it closes: set directly, the Launchpad stayed on the screen with nothing reaching it (an X
      * desktop that stopped or connected under the home, a content that opened or ended under it).
      */
+    private boolean desktopPicture() {
+        return !apps.isActive() && (client instanceof DesktopInput || client instanceof WindowScopedInput
+                || client instanceof MacInput || client instanceof ScreenShareInput);
+    }
+
     private void setTarget(InputSink s) {
         if (client == SwitcherOverlay.INPUT && SwitcherOverlay.isShown()) beforeSwitcher = s;
-        else client = s;
+        else if (client != s) {
+            if (preview != null) preview.bind(null, true, 1);
+            if (externalGestures != null) externalGestures.close();
+            externalGestures = null;
+            client = s;
+        }
         syncDesktopKeyboard();
     }
 

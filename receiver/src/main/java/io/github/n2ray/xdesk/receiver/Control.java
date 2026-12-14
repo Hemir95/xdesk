@@ -8,6 +8,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 
 import io.github.n2ray.xdesk.input.DirectTouch;
+import io.github.n2ray.xdesk.input.PictureTouch;
 import io.github.n2ray.xdesk.input.GestureOutput;
 import io.github.n2ray.xdesk.input.Input;
 import io.github.n2ray.xdesk.input.Scheduler;
@@ -53,6 +54,8 @@ final class Control {
     private final WheelSteps wheelSteps = new WheelSteps();
     private final Touchpad pad;
     private final DirectTouch direct;
+    private final PictureTouch viewport;
+    private boolean desktop;
     /** Fingers move the phone's cursor rather than touching where they are: in mouse mode and on the Linux desktop. */
     private boolean touchpad = true;
     // Mouse
@@ -94,7 +97,7 @@ final class Control {
         @Override public long now() { return SystemClock.uptimeMillis(); }
     };
 
-    Control(Receiver r, View picture, Handler ui) {
+    Control(Receiver r, View picture, Handler ui, Runnable placeCursor) {
         this.r = r;
         this.picture = picture;
         this.ui = ui;
@@ -103,6 +106,29 @@ final class Control {
         tuning.doubleTapMs = ViewConfiguration.getDoubleTapTimeout();
         pad = new Touchpad(tuning, scheduler, out);
         direct = new DirectTouch(tuning, scheduler, out);
+        viewport = new PictureTouch(tuning, scheduler, new PictureTouch.Sink() {
+            public void position(float x, float y) { positionFraction(x, y); }
+            public void button(int b, boolean down) { Control.this.button(b, down); }
+            public void scroll(float dy, float dx) { out.scroll(Input.WHEEL, dx, dy); }
+            public void transformed(float scale, float x, float y) {
+                picture.setPivotX(0);
+                picture.setPivotY(0);
+                picture.setScaleX(scale);
+                picture.setScaleY(scale);
+                picture.setTranslationX(x);
+                picture.setTranslationY(y);
+                placeCursor.run();
+            }
+        }, true);
+        picture.addOnLayoutChangeListener((v, l, t, right, b, ol, ot, or, ob) -> {
+            if (l != ol || t != ot || right != or || b != ob) viewport.reset();
+            viewport.bounds(v.getWidth(), v.getHeight());
+        });
+    }
+
+    void setDesktop(boolean active) {
+        if (desktop != active) release();
+        desktop = active;
     }
 
     /** A touch on the screen, or a mouse with a button down. */
@@ -111,34 +137,49 @@ final class Control {
         // The phone's keyboard on the picture is pressed where the finger is, even when the rest is a touchpad
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) onKeys = onKeyboard(e.getY());
         if (onKeys) return onKeys(e);
+        if (!touchpad && desktop) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN &&
+                    (e.getX() < picture.getLeft() || e.getY() < picture.getTop()
+                    || e.getX() >= picture.getRight() || e.getY() >= picture.getBottom())) return false;
+            int samples = e.getActionMasked() == MotionEvent.ACTION_MOVE ? e.getHistorySize() : 0;
+            for (int h = 0; h <= samples; h++) {
+                fill(e, h == samples ? -1 : h);
+                for (int i = 0; i < touches.count; i++) {
+                    touches.x[i] -= picture.getLeft();
+                    touches.y[i] -= picture.getTop();
+                }
+                viewport.onTouch(touches);
+            }
+            return true;
+        }
         if (!touchpad && direct.fingers() && (features & FEATURE_TOUCH) != 0) {
             sendTouches(e);
             return true;
         }
-        fill(e);
+        fill(e, -1);
         if (touchpad) pad.onTouch(touches);
         else direct.onTouch(touches);
         return true;
     }
 
     /** MotionEvent into the engines' reused arrays. */
-    private void fill(MotionEvent e) {
+    private void fill(MotionEvent e, int history) {
         Touches t = touches;
-        int action = e.getActionMasked(), index = e.getActionIndex();
+        int action = history < 0 ? e.getActionMasked() : MotionEvent.ACTION_MOVE, index = e.getActionIndex();
         if ((action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP) && index >= Touches.MAX) {
             action = MotionEvent.ACTION_MOVE;
             index = 0;
         }
         t.action = action;
         t.index = action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP ? index : 0;
-        t.time = e.getEventTime();
+        t.time = history < 0 ? e.getEventTime() : e.getHistoricalEventTime(history);
         t.tool = e.getToolType(0);
         int n = Math.min(e.getPointerCount(), Touches.MAX);
         t.count = n;
         for (int i = 0; i < n; i++) {
             t.id[i] = e.getPointerId(i);
-            t.x[i] = e.getX(i);
-            t.y[i] = e.getY(i);
+            t.x[i] = history < 0 ? e.getX(i) : e.getHistoricalX(i, history);
+            t.y[i] = history < 0 ? e.getY(i) : e.getHistoricalY(i, history);
         }
     }
 
@@ -154,7 +195,7 @@ final class Control {
     private boolean onKeyboard(float y) {
         int h = picture.getHeight();
         if (imeTop >= 0xFFFF || h <= 1) return false;
-        return (y - picture.getTop()) / (h - 1) * 65535 >= imeTop;
+        return viewport.fractionY(y - picture.getTop()) * 65535 >= imeTop;
     }
 
     /**
@@ -301,6 +342,10 @@ final class Control {
 
     void release() {
         cancelTouches();
+        if (onKeys) button(LEFT, false);
+        onKeys = false;
+        viewport.reset();
+        wheelSteps.clear();
         pad.cancel();
         direct.cancel();
         buttons(0);
@@ -312,8 +357,10 @@ final class Control {
     void position(float x, float y) {
         int w = picture.getWidth(), h = picture.getHeight();
         if (w <= 1 || h <= 1) return;
-        float fx = Math.max(0, Math.min(1, (x - picture.getLeft()) / (w - 1)));
-        float fy = Math.max(0, Math.min(1, (y - picture.getTop()) / (h - 1)));
+        positionFraction(viewport.fractionX(x - picture.getLeft()), viewport.fractionY(y - picture.getTop()));
+    }
+
+    private void positionFraction(float fx, float fy) {
         int px = Math.round(fx * 65535), py = Math.round(fy * 65535);
         r.send(POSITION, new byte[] { (byte) (px >> 8), (byte) px, (byte) (py >> 8), (byte) py });
     }

@@ -20,6 +20,12 @@ final class ScreenShareInput implements InputSink {
     /** Linux key code -> the keysym sent down for it, to let go of the same one. */
     private final HashMap<Integer, Integer> down = new HashMap<>();
 
+    android.view.SurfaceView picture() {
+        return com.termux.x11.screenshare.ScreenShareActivity.pictureFor(hostId);
+    }
+
+    void refreshCursor() { com.termux.x11.screenshare.ScreenShareActivity.refreshCursor(hostId); }
+
     ScreenShareInput(String hostId) {
         this.hostId = hostId;
     }

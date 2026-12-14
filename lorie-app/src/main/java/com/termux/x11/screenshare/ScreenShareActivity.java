@@ -39,6 +39,14 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
     private ScreenShareSession session;
     private boolean sampling;
 
+    public static SurfaceView pictureFor(String hostId) {
+        return isShowing(hostId) ? showing.view : null;
+    }
+
+    public static void refreshCursor(String hostId) {
+        if (isShowing(hostId)) showing.placeArrow();
+    }
+
     public static boolean isShowing(String hostId) {
         ScreenShareActivity a = showing;
         return a != null && hostId.equals(a.hostId) && !a.isFinishing();
@@ -88,12 +96,12 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
         // made the system leave the whole window out of the composition) is gathered again only after a layout
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) arrow.getLayoutParams();
         CursorUpdates.Shape shape = arrow.shape;
-        float sx = (float) view.getWidth() / session.width;
-        float sy = (float) view.getHeight() / session.height;
+        float sx = view.getScaleX() * view.getWidth() / session.width;
+        float sy = view.getScaleY() * view.getHeight() / session.height;
         int w = shape == null ? arrow.w() : Math.max(1, Math.round(shape.bitmap.getWidth() * sx));
         int h = shape == null ? arrow.h() : Math.max(1, Math.round(shape.bitmap.getHeight() * sy));
-        int left = Math.round(view.getLeft() + (float) pointerX * view.getWidth() / session.width - (shape == null ? arrow.tip : shape.hotX * sx));
-        int top = Math.round(view.getTop() + (float) pointerY * view.getHeight() / session.height - (shape == null ? arrow.tip : shape.hotY * sy));
+        int left = Math.round(view.getX() + pointerX * sx - (shape == null ? arrow.tip : shape.hotX * sx));
+        int top = Math.round(view.getY() + pointerY * sy - (shape == null ? arrow.tip : shape.hotY * sy));
         if (lp.leftMargin != left || lp.topMargin != top || lp.width != w || lp.height != h) {
             lp.width = w;
             lp.height = h;

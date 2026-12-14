@@ -2,16 +2,14 @@
 package io.github.n2ray.xdesk.input;
 
 /**
- * Touches on the picture of a mouse-only desktop that is shown whole, with nothing to pan or zoom (a Mac through
- * macOS Screen Sharing): {@link ViewportGestures}, the same ones XDesk's own desktop uses on the phone, so both feel
- * the same, reaching an absolute pointer instead of synthetic touches —
+ * Desktop gestures in picture-local pixels. Zoom is opt-in for surfaces that render the transform.
  * <ul>
  * <li>a tap clicks with the left button where it landed (a second tap within the double-tap time repeats there, so
  * the target sees the double click);</li>
  * <li>one finger dragging scrolls what is under it, with momentum after the lift;</li>
  * <li>a long press that lifts where it started is the right click, a long press that moves drags with the left
  * button (INPUT.md §3.2);</li>
- * <li>a two-finger tap is the right click, two fingers moving scroll, three fingers are left to the target.</li>
+ * <li>a two-finger tap is the right click, two fingers moving scroll, a pinch zooms and a zoomed picture pans.</li>
  * </ul>
  * Positions are fractions of the picture, so the sink scales them to its own pixels (the target's display mode, its
  * letterboxing and HiDPI) and nothing here changes when the video does. What a position, a button and wheel steps
@@ -26,14 +24,26 @@ public final class PictureTouch implements ViewportGestures.Target {
         void button(int button, boolean down);
         /** Wheel steps, dy > 0 the wheel turning down; fractions add up at the sink. */
         void scroll(float dy, float dx);
+        default void transformed(float scale, float left, float top) { }
+        default boolean canCycle() { return false; }
+        default void cycle(int step) { }
+        default void finishCycle(boolean cancel) { }
     }
 
     private final Tuning tuning;
     private final Sink sink;
     private final ViewportGestures gestures;
+    private final boolean scalable;
+    private float scale = 1, left, top;
+    private int pen = -1;
     private int width = 1, height = 1;
 
     public PictureTouch(Tuning tuning, Scheduler clock, Sink sink) {
+        this(tuning, clock, sink, false);
+    }
+
+    public PictureTouch(Tuning tuning, Scheduler clock, Sink sink, boolean scalable) {
+        this.scalable = scalable;
         this.tuning = tuning;
         this.sink = sink;
         gestures = new ViewportGestures(clock, this, tuning.density, tuning.slopDp * tuning.density,
@@ -42,27 +52,66 @@ public final class PictureTouch implements ViewportGestures.Target {
 
     /** The picture's size in pixels: positions come in as pixels of it and go out as fractions. */
     public void bounds(int width, int height) {
+        if (width != this.width || height != this.height) reset();
         this.width = Math.max(1, width);
         this.height = Math.max(1, height);
     }
 
     public void onTouch(Touches e) {
+        if (e.action == Touches.CANCEL || e.count == 0) {
+            cancel();
+            return;
+        }
+        if (e.action == Touches.DOWN && (e.tool == Touches.TOOL_STYLUS || e.tool == Touches.TOOL_ERASER)) {
+            cancel();
+            pen = e.id[0];
+            touch(Touches.DOWN, e.x[0], e.y[0]);
+            return;
+        }
+        if (pen >= 0) {
+            for (int i = 0; i < e.count; i++) {
+                if (e.id[i] != pen) continue;
+                position(e.x[i], e.y[i]);
+                if (e.action == Touches.UP || (e.action == Touches.POINTER_UP && e.index == i)) cancel();
+                return;
+            }
+            cancel();
+            return;
+        }
         gestures.onTouch(e);
+        if (e.action == Touches.UP && scale < 1.02f && scale != 1) apply(1, 0, 0);
     }
 
     /** The gesture is over, whatever it held is let go (INPUT.md §2 cancel). */
     public void cancel() {
+        if (pen >= 0) sink.button(Input.LEFT, false);
+        pen = -1;
         gestures.cancel();
     }
 
     // --- ViewportGestures.Target ---
 
-    public float zoom() {
-        return 1;
+    public float zoom() { return scale; }
+    public float fractionX(float x) { return fraction((x - left) / scale, width); }
+    public float fractionY(float y) { return fraction((y - top) / scale, height); }
+
+    public void reset() {
+        cancel();
+        if (scale != 1) apply(1, 0, 0);
     }
 
-    /** The picture is the screen's size: there is no local zoom or pan for two fingers to change. */
-    public void transform(float ratio, float fromX, float fromY, float toX, float toY) { }
+    public void transform(float ratio, float fromX, float fromY, float toX, float toY) {
+        if (!scalable) return;
+        float next = Math.max(1, Math.min(2.5f, scale * ratio));
+        apply(next, toX - (fromX - left) * next / scale, toY - (fromY - top) * next / scale);
+    }
+
+    private void apply(float next, float x, float y) {
+        scale = next;
+        left = Math.max(width * (1 - scale), Math.min(0, x));
+        top = Math.max(height * (1 - scale), Math.min(0, y));
+        sink.transformed(scale, left, top);
+    }
 
     public void touch(int action, float x, float y) {
         position(x, y);
@@ -77,7 +126,7 @@ public final class PictureTouch implements ViewportGestures.Target {
 
     /** Finger travel in pixels to wheel steps, the content following the finger when natural (§3.1). */
     public void scroll(float dx, float dy) {
-        float sign = tuning.naturalScroll ? -1 : 1, step = tuning.scrollStepDp * tuning.density;
+        float sign = tuning.naturalScroll ? -1 : 1, step = tuning.scrollStepDp * tuning.density * scale;
         sink.scroll(sign * dy / step, sign * dx / step);
     }
 
@@ -88,7 +137,7 @@ public final class PictureTouch implements ViewportGestures.Target {
     }
 
     public boolean canCycle() {
-        return false;
+        return sink.canCycle();
     }
 
     public void context(float x, float y) {
@@ -97,12 +146,12 @@ public final class PictureTouch implements ViewportGestures.Target {
         sink.button(Input.RIGHT, false);
     }
 
-    public void cycle(int step) { }
+    public void cycle(int step) { sink.cycle(step); }
 
-    public void finishCycle(boolean cancel) { }
+    public void finishCycle(boolean cancel) { sink.finishCycle(cancel); }
 
     private void position(float x, float y) {
-        sink.position(fraction(x, width), fraction(y, height));
+        sink.position(fractionX(x), fractionY(y));
     }
 
     private static float fraction(float v, int size) {
