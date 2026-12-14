@@ -52,6 +52,19 @@ jobs:
     - name: Fetch submodules
       run: git submodule update --init --recursive --jobs 8 --depth 1
 
+    # Protocol v3 service paired with the built-in image.
+    - uses: actions/checkout@v7
+      with:
+        repository: n2ray/termux-va
+        ref: faf10039dfc41756d16139926d323374811a322a
+        path: build/termux-va-src
+        persist-credentials: false
+    - name: Build the MediaCodec service for the built-in Linux
+      run: |
+        src=build/termux-va-src
+        cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+        "$cc" -std=c11 -O2 -fPIE -pie -Wl,-z,max-page-size=16384 -I"$src/common" "$src/daemon/termux-va.c" \
+          -o lorie-app/src/main/jniLibs/arm64-v8a/libtermux_va.so -lmediandk -llog -landroid
     - name: Build
       run: ./gradlew assembleDebug
     - name: Store app-universal-debug

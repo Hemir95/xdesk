@@ -68,7 +68,7 @@ PixmapPtr todGlamorPixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds
 #define DRM_FORMAT_MOD_LINEAR 0
 #include "dri3-export.h"
 
-extern void android_shmem_sysv_shm_force(uint8_t enable);
+
 
 #define unused __attribute__((unused))
 #define log(prio, ...) __android_log_print(ANDROID_LOG_ ## prio, "LorieNative", __VA_ARGS__)
@@ -405,7 +405,7 @@ void ddxUseMsg(void) {
     ErrorF("-legacy-drawing        use legacy drawing, without using AHardwareBuffers\n");
     ErrorF("-force-bgra            force flipping colours (RGBA->BGRA)\n");
     ErrorF("-disable-dri3          disabling DRI3 support (to let lavapipe work)\n");
-    ErrorF("-force-sysvshm         force using SysV shm syscalls\n");
+    ErrorF("-force-sysvshm         legacy option (ignored)\n");
     ErrorF("-check-drawing         run server only able to draw some test image (for testing if rendering root window works or not),\n");
     ErrorF("-disable-gpu-present   disable offloading Present copies to the GPU, always use the CPU path\n");
     ErrorF("-tag tag               open this display in a separate Android window identified by tag\n");
@@ -448,7 +448,7 @@ int ddxProcessArgument(unused int argc, unused char *argv[], unused int i) {
     }
 
     if (strcmp(argv[i], "-force-sysvshm") == 0) {
-        android_shmem_sysv_shm_force(1);
+        // Legacy flag. Android cannot safely issue native SysV IPC calls.
         return 1;
     }
 

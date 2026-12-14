@@ -4,6 +4,7 @@
 # A package's version is the one in its DEBIAN/control: raise it with every change (the app asks for a version,
 # lorie-app/src/main/assets/linux/xdesk-update).
 set -eu
+umask 022
 SRC=$(cd "$(dirname "$0")" && pwd)
 OUT=$1
 # XDesk's repository (linux/make-repo.sh makes it). Its public key, once there is one, is linux/apt/xdesk-archive.asc:
@@ -16,7 +17,9 @@ GOOGLE_KEY=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
 
 # Also used by xdesk-apt's publisher in a minimal Ubuntu build container.
 [ "$(dpkg --print-architecture)" = arm64 ] || { echo "build in an arm64 Ubuntu container" >&2; exit 1; }
-apt-get install -y --no-install-recommends g++ libva-dev libglx-dev libgl-dev libxcb1-dev libxrandr-dev
+if [ "${XDESK_OFFLINE:-0}" != 1 ]; then
+    apt-get install -y --no-install-recommends gcc pkg-config libdrm-dev libpipewire-0.3-dev
+fi
 mkdir -p "$OUT"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
@@ -24,7 +27,11 @@ export GNUPGHOME=$W/gnupg
 mkdir -m 700 "$GNUPGHOME"
 
 fetch_key() {  # url fingerprint file
-    curl -fsSL --retry 3 "$1" | gpg --dearmor > "$3"
+    if [ "${XDESK_OFFLINE:-0}" = 1 ]; then
+        cp "${XDESK_KEYRINGS:?}/${3##*/}" "$3"
+    else
+        curl -fsSL --retry 3 "$1" | gpg --dearmor > "$3"
+    fi
     gpg --show-keys --with-colons "$3" | awk -F: '$1 == "fpr" { print $10 }' | grep -qx "$2" ||
         { echo "key $1: fingerprint is not $2" >&2; exit 1; }
     chmod 644 "$3"
@@ -35,8 +42,9 @@ for p in "$SRC"/packages/*/; do
     t=$W/$name
     cp -a "$p" "$t"
     if [ "$name" = xdesk-core ]; then
-        sh "$SRC/chrome-zink/build.sh" "$t/usr/lib/xdesk/chrome-zink"
-        sh "$SRC/chrome-zink/build-kopper.sh" "$t/usr/lib/xdesk/chrome-zink/gl"
+        sh "$SRC/hwvideo/build.sh" "$t"
+        cc -std=gnu11 -Wall -Wextra -O2 "$SRC/audio/xdesk-audiod.c" \
+            $(pkg-config --cflags --libs libpipewire-0.3) -o "$t/usr/lib/xdesk/xdesk-audiod"
         mkdir -p "$t/usr/share/xdesk/keyrings"
         fetch_key https://packages.mozilla.org/apt/repo-signing-key.gpg "$MOZILLA_KEY" "$t/usr/share/xdesk/keyrings/packages.mozilla.org.gpg"
         fetch_key https://dl.google.com/linux/linux_signing_key.pub "$GOOGLE_KEY" "$t/usr/share/xdesk/keyrings/google-chrome.gpg"
@@ -57,4 +65,4 @@ for p in "$SRC"/packages/*/; do
     echo "$OUT/${name}_${v}_${arch}.deb"
 done
 
-sh "$SRC/xfwm4/build.sh" "$OUT"
+[ "${XDESK_CORE_ONLY:-0}" = 1 ] || sh "$SRC/xfwm4/build.sh" "$OUT"

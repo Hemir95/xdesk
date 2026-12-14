@@ -1,0 +1,27 @@
+#!/bin/sh
+# The calling session owns this private runtime directory and its D-Bus session.
+cd "${XDG_RUNTIME_DIR:?}" || exit 1
+unset PULSE_SERVER
+pipewire >pipewire.log 2>&1 </dev/null &
+pw=$!
+i=0
+until [ -S pipewire-0 ] && pw-cli info 0 >/dev/null 2>&1; do
+    kill -0 "$pw" 2>/dev/null && [ "$i" -lt 100 ] || exit 1
+    sleep 0.1; i=$((i+1))
+done
+wireplumber >wireplumber.log 2>&1 </dev/null &
+pipewire-pulse >pipewire-pulse.log 2>&1 </dev/null &
+"${0%/*}/xdesk-audiod" --playback >xdesk-audiod.log 2>&1 </dev/null &
+bridge=$!
+i=0
+until pactl list short sinks 2>/dev/null | awk '$2 == "xdesk" { found=1 } END { exit !found }'; do
+    kill -0 "$bridge" 2>/dev/null && [ "$i" -lt 100 ] || exit 1
+    sleep 0.1; i=$((i+1))
+done
+# PipeWire-Pulse may list the sink before WirePlumber publishes its default metadata.
+i=0
+until [ "$(pactl get-default-sink 2>/dev/null)" = xdesk ]; do
+    [ "$i" -lt 50 ] || exit 1
+    pactl set-default-sink xdesk 2>/dev/null || true
+    sleep 0.1; i=$((i+1))
+done

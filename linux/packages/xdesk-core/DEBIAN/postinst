@@ -13,10 +13,49 @@ vblank() {
 rootway() {
     install -m 4755 /usr/bin/setpriv /usr/lib/xdesk/setpriv-root.new && mv -f /usr/lib/xdesk/setpriv-root.new /usr/lib/xdesk/setpriv-root
 }
-if [ "$1" = triggered ]; then vblank; rootway; /usr/lib/xdesk/xdesk-gpu; exit 0; fi
+# Hardware video decoding, for every program (linux/hwvideo says why and how): a libdrm that knows the phone's GPU node,
+# and the VA-API driver in libva's own directory. Our libdrm stands in front of the distribution's by an absolute NEEDED
+# entry (/usr/lib/aarch64-linux-gnu/libdrm.so.2, DEBIAN/control's libdrm2) - which every process loads, so the directory
+# that makes it the libdrm.so.2 of the whole system (/etc/ld.so.conf.d/00-xdesk-hwvideo.conf) is only in the loader's
+# search order while that file is there: without it, nothing that links libdrm could start at all, and one program's
+# decoder is not worth every program's linking. Depends has dpkg install libdrm2 first; this check is for a system
+# whose libdrm2 was forced out since (hardware decoding off, everything else as it was), and a reinstall puts it back.
+REAL_LIBDRM=/usr/lib/aarch64-linux-gnu/libdrm.so.2
+hwvideo() {
+    conf=/etc/ld.so.conf.d/00-xdesk-hwvideo.conf
+    if [ -e "$REAL_LIBDRM" ]; then
+        mkdir -p /etc/ld.so.conf.d
+        printf '/usr/lib/xdesk/libdrm\n' > "$conf"
+    else
+        rm -f "$conf"
+    fi
+    ldconfig || true
+    # The one value libva cannot work out here: an X display names no driver, and its X11 path is what mpv, VLC and
+    # GStreamer use. /etc/environment is PAM's file, not this package's: each line is added once and taken out again
+    # on removal (postrm).
+    # MOZ_SHM_NO_SEALS: Android's SELinux refuses Firefox's read-only reopen of a memfd through /proc/self/fd/N, so
+    # its parent falls back to POSIX shm while a content process still expects seals and aborts. Burrow cannot stand
+    # in for that reopen (a dup() keeps O_RDWR, and Chrome checks the read-only fd really is one), so Firefox is told
+    # to use unsealed shm everywhere - the configuration Mozilla supports for systems without that reopen.
+    for line in LIBVA_DRIVER_NAME=termuxva MOZ_SHM_NO_SEALS=1; do
+        grep -qxF "$line" /etc/environment 2>/dev/null && continue
+        [ -s /etc/environment ] && [ -n "$(tail -c 1 /etc/environment 2>/dev/null)" ] && printf '\n' >> /etc/environment
+        printf '%s\n' "$line" >> /etc/environment
+    done
+    # MOZ_DRM_DEVICE was one of them until Mesa xdesk9: Firefox takes its decode device from the EGL device string,
+    # and the override named the same node (/dev/kgsl-3d0) a second way. A system that has the line from an older
+    # install loses it here.
+    sed -i '/^MOZ_DRM_DEVICE=\/dev\/kgsl-3d0$/d' /etc/environment 2>/dev/null || true
+}
+# The VA-API driver is the system Mesa's own file, in libva's own directory: dri/termuxva_drv_video.so (and
+# kgsl_drv_video.so beside it) are symlinks into its libgallium - the same file the desktop's GL is, which is what makes
+# one Mesa possible at all (linux/hwvideo/build-mesa.sh). Nothing here puts a driver there any more: there is no facade
+# and no second gallium, so nothing to put back when a Mesa package touches that directory. What does come back is the
+# Mesa: the trigger on it below runs xdesk-gpu again.
+if [ "$1" = triggered ]; then vblank; rootway; hwvideo; /usr/lib/xdesk/xdesk-gpu || true; exit 0; fi
 [ "$1" = configure ] || exit 0
-OLD=$2
 vblank
+hwvideo
 
 # The desktop's user: xdesk (1000), in the groups sudo, audio, video. The Ubuntu image's own "ubuntu" (1000) becomes
 # it. XDesk binds the home it keeps at /home/xdesk; a new one (the image) starts from /etc/skel
@@ -73,6 +112,4 @@ if [ -L /usr/local/bin/sudo ] || grep -qs "XDesk's built-in Linux: sudo" /usr/lo
 
 # The GPU drivers (xdesk-gpu says which and why); without network now, the app's next start tries again
 /usr/lib/xdesk/xdesk-gpu || true
-
-# Steps for one version only go below, each under: if [ -n "$OLD" ] && dpkg --compare-versions "$OLD" lt N; then ...
 exit 0

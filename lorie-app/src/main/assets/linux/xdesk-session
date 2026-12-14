@@ -1,7 +1,5 @@
 #!/bin/sh
-# XDesk's built-in Linux: the desktop session (the app writes this file into the system at every start). The app starts it in the container with DISPLAY, LANG and
-# XDESK_GPU set, after its own X server is up. Sound goes the way the Termux desktop's does: a null sink whose
-# monitor XDesk reads from /tmp/xdesk-audio (through its X server).
+# The desktop, launch requests and PipeWire share one session bus. Old images retain PulseAudio.
 # The system's own language when the user has set one (sudo update-locale LANG=...), else the app's English
 if [ -r /etc/default/locale ]; then
     . /etc/default/locale
@@ -16,7 +14,7 @@ export XDG_CONFIG_DIRS=/etc/xdg XDG_DATA_DIRS=/usr/local/share:/usr/share
 export NO_AT_BRIDGE=1
 # D-Bus needs a machine id; the image has none of its own
 # The system files below are written once, as root; the --user pass has their environment already (exec keeps it)
-if [ "$1" != --user ]; then
+if [ "$1" != --user ] && [ "$1" != --bus ]; then
 [ -s /etc/machine-id ] || dbus-uuidgen > /etc/machine-id 2>/dev/null
 mkdir -p /var/lib/dbus && [ -s /var/lib/dbus/machine-id ] || cp /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null
 fi
@@ -32,10 +30,20 @@ fi
 export MOZ_SHM_NO_SEALS=1
 export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
 
+if [ -f /usr/lib/xdesk/libdrm/libdrm.so.2 ]; then
+    export ANGLE_FEATURE_OVERRIDES_DISABLED=explicitFragmentLocations
+    if [ "${XDESK_GPU:-0}" = 1 ] && [ -e /dev/kgsl-3d0 ]; then
+        export TU_DEBUG="${TU_DEBUG:-sysmem}" LIBVA_DRIVER_NAME=termuxva
+    fi
+    if [ "$1" != --user ] && [ "$1" != --bus ]; then
+        mkdir -p /etc/chromium.d
+        echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --gtk-version=3"' >/etc/chromium.d/xdesk
+    fi
+else
 # Chromium (apt install chromium), read by Debian's launcher: no sandbox (no namespaces either). On the GPU, ANGLE
 # on GL (Zink): with Vulkan compositing WebGL and the compositor share no memory and every frame stalls on
 # ReadPixels; sysmem keeps Turnip's tiles from flickering when SurfaceFlinger composes the screen on the GPU.
-if [ "$1" != --user ]; then
+if [ "$1" != --user ] && [ "$1" != --bus ]; then
 # The app starts the video service (termux-va) just before this: its socket may come a moment later, and without it
 # Chrome gets the software-decoding flags until the next start (0.8.0-beta.1, a fresh system: 23 November)
 if [ "${XDESK_GPU:-0}" = 1 ] && [ -e /dev/kgsl-3d0 ]; then
@@ -92,8 +100,10 @@ else
 fi
 fi
 
+fi
+
 # From here on as xdesk: the sound server, the launcher's server, the desktop. The environment so far goes with it
-if [ "$1" != --user ] && getent passwd xdesk >/dev/null 2>&1; then
+if [ "$1" != --user ] && [ "$1" != --bus ] && getent passwd xdesk >/dev/null 2>&1; then
     mkdir -p "$XDG_RUNTIME_DIR" && chown xdesk:xdesk "$XDG_RUNTIME_DIR" 2>/dev/null; chmod 700 "$XDG_RUNTIME_DIR"
     exec /usr/local/bin/xdesk-asuser xdesk /bin/sh "$0" --user
 fi
@@ -120,6 +130,13 @@ elif [ -f "$bookmarks" ] && grep -Eq '^file:///mnt/phone (Phone storage|手机�
     fi
 fi
 
+if [ "${XDESK_PIPEWIRE:-0}" = 1 ]; then
+    if [ "$1" != --bus ]; then
+        exec dbus-run-session -- /bin/sh "$0" --bus
+    fi
+    unset PULSE_SERVER
+    /bin/sh /usr/lib/xdesk/start-audio
+else
 # Its socket at a fixed place, for every client through PULSE_SERVER: one place for the desktop's programs and for those
 # run as root (sudo), whose runtime directories differ
 export PULSE_SERVER=unix:/tmp/xdesk-pulse
@@ -139,6 +156,8 @@ if command -v pulseaudio >/dev/null 2>&1; then
         sleep 1
     done
     pactl set-default-sink xdesk >/dev/null 2>&1
+fi
+
 fi
 
 # xfwm4 without GLX vblank (xdesk-core says why): xfwm4 writes all its settings into the user's xfconf file on its
@@ -167,6 +186,8 @@ esac
 # "Apps only" (a program was opened from XDesk's launcher with the system not running): the window manager and the
 # settings daemon, no panel or desktop. Opening the whole desktop later adds those (xdesk-desktop)
 if [ "${XDESK_APPS_ONLY:-0}" = 1 ]; then
+    if [ "$1" = --bus ]; then xfsettingsd --daemon >/dev/null 2>&1; exec xfwm4; fi
     exec dbus-launch --exit-with-session sh -c 'xfsettingsd --daemon >/dev/null 2>&1; exec xfwm4'
 fi
+[ "$1" != --bus ] || exec startxfce4
 exec dbus-launch --exit-with-session startxfce4

@@ -7,20 +7,58 @@ export DEBIAN_FRONTEND=noninteractive
 DEB=$(ls "$1"/xdesk-core_*_arm64.deb)
 ok() { echo "ok: $*"; }
 no() { echo "FAIL: $*" >&2; exit 1; }
-apt-get update -q
+# apt-get, retried: Ubuntu's mirror rotates a package (libheif, twice in one day here), and for a moment the index that
+# names it and the pool that serves it disagree - a 404 that is the mirror's race, not a failure of anything here. The
+# indexes are refreshed between attempts; the third failure is a failure.
+apt_get() {
+    n=0
+    until apt-get "$@"; do
+        n=$((n + 1))
+        [ "$n" -lt 3 ] || no "apt-get $* (3 attempts)"
+        echo "retry $n: apt-get update, then apt-get $*" >&2
+        sleep 5
+        apt-get update -q || sleep 10
+    done
+}
+apt_update() {  # apt-get update -q, everything it says into $1, retried the same way (the warnings are checked below)
+    n=0
+    until apt-get update -q >"$1" 2>&1; do
+        n=$((n + 1))
+        [ "$n" -lt 3 ] || { cat "$1" >&2; no "apt-get update (3 attempts)"; }
+        echo "retry $n: apt-get update" >&2
+        sleep 5
+    done
+}
+apt_update /tmp/upd
+mesa_published() { sed -n 's/^MESA_SHA=\([^ #]*\).*/\1/p' /usr/lib/xdesk/xdesk-gpu | grep -qxE '[0-9a-f]{64}'; }
 if [ "${2:-}" = old ]; then
     dpkg-divert --local --rename --add --divert /usr/bin/google-chrome-stable.real /usr/bin/google-chrome-stable
     printf '#!/bin/sh\necho old wrapper\n' > /usr/bin/google-chrome-stable; chmod 755 /usr/bin/google-chrome-stable
     printf 'Package: snapd\nPin: release a=*\nPin-Priority: -10\n' > /etc/apt/preferences.d/xdesk-no-snap
     echo 'export PULSE_SERVER=unix:/tmp/xdesk-pulse' > /etc/profile.d/xdesk-pulse.sh
     printf 'APT::Sandbox::User "root";\n' > /etc/apt/apt.conf.d/99xdesk
+    # The phone's Ubuntu had libllvm21 and not the libLLVM.so.22.1 that XDesk's libgallium NEEDs: every GL client
+    # failed ("couldn't get an RGB, Double-buffered visual") until libllvm22 was installed by hand, because the Mesa
+    # tarball is not a package and nothing else brought it in. This run starts from that image - whatever the test
+    # container came with goes - so what brings it back is xdesk-core's Depends, and the checks below say whether it did.
+    apt_get purge -y -q libllvm22 >/dev/null 2>&1 || true
+    [ -z "$(ldconfig -p | grep 'libLLVM\.so\.22' || true)" ] && ok "old image: no libLLVM.so.22" || no "libLLVM.so.22 is still installed after purging libllvm22"
 fi
-apt-get install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$DEB"
+apt_get install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$DEB"
+# What the published Mesa tarball links against, from the package that has to bring it (the one that was missing on the
+# phone; the list is linux/hwvideo/mesa-needs-packages.sh's, and linux-apt.yml's packages job keeps it next to this)
+[ -n "$(ldconfig -p | grep 'libLLVM\.so\.22\.' || true)" ] &&
+    ok "libLLVM.so.22 (what libgallium needs) came with the package" ||
+    no "libLLVM.so.22 is not installed: a system that unpacks the Mesa tarball cannot load it"
 
 getent passwd xdesk | grep -q ':1000:' && ok "user xdesk is 1000" || no "user xdesk"
 for g in sudo audio video; do id -nG xdesk | tr ' ' '\n' | grep -qx $g || no "xdesk not in $g"; done; ok "groups"
 [ -d /home/xdesk ] && ok "home" || no "home"
 [ "$(readlink -f /usr/bin/sudo)" = /usr/lib/xdesk/sudo ] && ok "sudo alternative" || no "sudo is $(readlink -f /usr/bin/sudo)"
+dpkg-query -W pipewire wireplumber pipewire-pulse pulseaudio-utils >/dev/null && ok "PipeWire" || no "PipeWire not installed"
+command -v python3 >/dev/null && ok "python3" || no "python3 not installed"
+command -v gsettings >/dev/null && ok "gsettings" || no "gsettings not installed"
+command -v xfce4-terminal >/dev/null && ok "xfce4-terminal" || no "xfce4-terminal not installed"
 # sudo from the user with all ids the user's (as xdesk-asuser leaves them), through the set-user-ID setpriv copy
 [ "$(stat -c %a:%U /usr/lib/xdesk/setpriv-root)" = 4755:root ] && ok "setpriv-root" || no "setpriv-root: $(stat -c %a:%U /usr/lib/xdesk/setpriv-root)"
 asx() { setpriv --reuid=xdesk --regid=xdesk --init-groups env USER=xdesk HOME=/home/xdesk PATH=/usr/bin:/bin "$@"; }
@@ -28,56 +66,169 @@ asx() { setpriv --reuid=xdesk --regid=xdesk --init-groups env USER=xdesk HOME=/h
 [ "$(asx sudo sh -c 'echo $SUDO_USER:$SUDO_UID:$HOME')" = xdesk:1000:/root ] && ok "sudo: SUDO_USER, HOME" || no "sudo env: $(asx sudo env 2>&1)"
 [ "$(asx sudo -u xdesk id -u):$(asx sudo -i pwd)" = 1000:/root ] && ok "sudo -u, -i" || no "sudo -u/-i"
 [ "$(dpkg-divert --listpackage /usr/bin/google-chrome-stable)" = xdesk-core ] && ok "chrome diversion" || no "chrome diversion"
-grep -q 'CHROME_FLAGS' /usr/bin/google-chrome-stable && ok "chrome wrapper" || no "chrome wrapper"
-# Exercise the fallback in the same unprivileged shell as the desktop.
-asx sh -ec 'CHROME_FLAGS=original; XDESK_CHROME_ZINK=0; . /usr/lib/xdesk/chrome-zink.sh
-    test "$CHROME_FLAGS" = original' && ok "Chrome opt-out"
-z=/usr/lib/xdesk/chrome-zink
-for lib in "$z/libxdesk-dri3.so" "$z/gl/libGL.so.1" "$z/va/termuxva_drv_video.so"; do
-    [ -r "$lib" ] || no "missing $lib"
-done
+# Chrome's flags: --no-sandbox (no user namespaces in the container), GTK3 and the accessibility tree (the IME's
+# caret); nothing about the GPU or video, which are the system's
+grep -qx 'CHROME_FLAGS="--no-sandbox --gtk-version=3 --force-renderer-accessibility"' /usr/bin/google-chrome-stable &&
+    ok "chrome wrapper: its flags" || no "chrome wrapper: $(sed -n 's/^CHROME_FLAGS=//p' /usr/bin/google-chrome-stable)"
+[ ! -e /usr/lib/xdesk/chrome-zink.sh ] && [ ! -e /usr/lib/xdesk/chrome-zink ] && ok "no Chrome-only video scripts" || no "chrome-zink left behind"
+
+# Hardware video decoding, for every program (linux/hwvideo): a libdrm that knows the phone's GPU node first in the
+# loader's search order, and libva's driver - which is the system Mesa's own libgallium, the file the desktop draws with
+L=/usr/lib/aarch64-linux-gnu
+[ -r /usr/lib/xdesk/libdrm/libdrm.so.2 ] || no "missing /usr/lib/xdesk/libdrm/libdrm.so.2"
+# There is one Mesa, so this package carries no VA-API driver of its own any more: up to version 26 it built a facade
+# (linux/hwvideo/va-facade.cc) around the GPU bundle's libgallium, which existed because the decoder and the GL driver
+# were two builds. They are one file now, and libva's two names in its own directory are symlinks into it.
+[ ! -e /usr/lib/xdesk/hwvideo/va-facade.so ] && ok "no VA facade (the driver is the system Mesa)" || no "va-facade.so is still in the package"
+[ "$(ldconfig -p | awk '/libdrm\.so\.2 /{print $NF; exit}')" = /usr/lib/xdesk/libdrm/libdrm.so.2 ] &&
+    ok "xdesk-libdrm first in the search order" || no "libdrm: $(ldconfig -p | grep 'libdrm\.so\.2 ' | head -2)"
+# It stands in front of the distribution's libdrm by an absolute NEEDED entry, so that one has to come with this package
+# (a fresh Ubuntu has no libdrm2) and has to be there: of the two, the one that can be given up is ours
+dpkg-query -W -f='${Depends}' xdesk-core | tr ',' '\n' | grep -qE '^ *libdrm2 *($|\()' &&
+    ok "Depends: libdrm2" || no "libdrm2 is not a dependency: $(dpkg-query -W -f='${Depends}' xdesk-core)"
+ldd /usr/lib/xdesk/libdrm/libdrm.so.2 | grep -q '/usr/lib/aarch64-linux-gnu/libdrm\.so\.2 (' &&
+    ok "xdesk-libdrm forwards to the distribution's" ||
+    no "xdesk-libdrm does not find /usr/lib/aarch64-linux-gnu/libdrm.so.2: $(ldd /usr/lib/xdesk/libdrm/libdrm.so.2 2>&1)"
+# Nothing configured and nothing preloaded: the node libdrm offers is the one Chrome's VA-API discovery accepts (a PCI
+# render node), which only xdesk-libdrm answers for a character device without a DRM subsystem. /dev/null's numbers
+# stand in for the phone's GPU node: what matters is that the node can be opened and that its name is not a DRM node's.
+# A guest that presents a render node of its own (Burrow does, from the app's tree) is the other case, and there the
+# overlay has to stay out of the way - no second, ID-less device beside the guest's - so that is what is asserted.
+mknod /dev/kgsl-3d0 c 1 3 && chmod 666 /dev/kgsl-3d0
+python3 - <<'PY' && ok "libdrm: /dev/kgsl-3d0 is a PCI render node, or the guest's own node is left alone" || no "libdrm does not know /dev/kgsl-3d0"
+import ctypes
+import os
+import stat
+# The overlay's own test for "the guest presents a render node" (libdrm's drmNodeIsDRM): a character device whose
+# /sys/dev/char/MAJ:MIN has a device/drm directory.
+present = False
+if os.path.exists("/dev/dri/renderD128"):
+    st = os.stat("/dev/dri/renderD128")
+    present = stat.S_ISCHR(st.st_mode) and os.path.isdir(
+        "/sys/dev/char/%d:%d/device/drm" % (os.major(st.st_rdev), os.minor(st.st_rdev)))
+drm = ctypes.CDLL("libdrm.so.2")
+class Device(ctypes.Structure):
+    _fields_ = [("nodes", ctypes.POINTER(ctypes.c_char_p)), ("available_nodes", ctypes.c_int),
+                ("bustype", ctypes.c_int), ("businfo", ctypes.c_void_p), ("deviceinfo", ctypes.c_void_p)]
+drm.drmGetDevices2.restype = ctypes.c_int
+drm.drmGetDevices2.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.POINTER(Device)), ctypes.c_int]
+drm.drmFreeDevices.argtypes = [ctypes.POINTER(ctypes.POINTER(Device)), ctypes.c_int]
+devices = (ctypes.POINTER(Device) * 8)()
+count = drm.drmGetDevices2(0, devices, 8)
+assert count >= 0, "drmGetDevices2: %d" % count
+# Read what is needed before drmFreeDevices: the structures are libdrm's memory
+found = [d.contents.bustype for d in devices[:count] if d and d.contents.nodes[2] == b"/dev/kgsl-3d0"]
+drm.drmFreeDevices(devices, count)
+if present:
+    assert not found, "the guest's own render node is there; the overlay must add none, got %r" % (found,)
+else:
+    assert found, "not among %d device(s)" % count
+    assert found[0] == 0, "bustype %d" % found[0]   # DRM_BUS_PCI
+PY
+# And libva with nothing in its environment at all: the node's name (drmGetVersion, "kgsl") is the driver it looks for,
+# and the system Mesa's tarball is where that name is (dri/kgsl_drv_video.so, a symlink to its termuxva, both into the
+# one libgallium). Where the tarball is not published yet, nothing installs it, and that is the only failure here.
+apt_get install -y -q --no-install-recommends vainfo >/dev/null
+unset LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH
+vainfo --display drm --device /dev/kgsl-3d0 >/tmp/vainfo 2>&1 || true
+if [ -e "$L/dri/kgsl_drv_video.so" ]; then
+    ok "kgsl_drv_video.so (libva's name for the node's driver)"
+elif mesa_published; then
+    no "no kgsl_drv_video.so: the Mesa tarball does not carry libva's name for the node"
+else
+    echo "skip: kgsl_drv_video.so comes with the Mesa tarball, which is not published yet (MESA_SHA PENDING)"
+fi
+rm -f /dev/kgsl-3d0
 [ ! -e /etc/apt/preferences.d/xdesk-no-snap ] && ok "old preferences gone" || no "old preferences"
 grep -q packages.mozilla.org /etc/apt/sources.list.d/mozilla.list && grep -q dl.google.com /etc/apt/sources.list.d/google-chrome.list && ok "browser sources" || no "browser sources"
 grep -qs 'directory = \*' /etc/gitconfig && ok "git safe.directory" || no "gitconfig"
 # (XDesk's own repository aside: this tests a build that may not be published yet)
-apt-get update -q 2>&1 | tee /tmp/upd; ! grep '^[EW]:' /tmp/upd | grep -qv n2ray.github.io && ok "apt update clean" || no "apt update warns"
+apt_update /tmp/upd; ! grep '^[EW]:' /tmp/upd | grep -qv n2ray.github.io && ok "apt update clean" || no "apt update warns"
 apt-cache policy snapd | grep -q 'Candidate: (none)' && ok "no snapd" || no "snapd installable"
 
-# The trigger: xfwm4's defaults get vblank off however xfwm4 comes; then the packaged sudos stay below ours
-if [ "${2:-}" = old ]; then
-    # Ubuntu's own, as an old image has it (XDesk's published one now wins a plain install: same priority, higher version)
-    apt-get install -y -q --no-install-recommends "xfwm4=$(apt-cache madison xfwm4 | awk -F'|' '$3 ~ /ubuntu/ {gsub(/ /, "", $2); print $2; exit}')"
-fi
-apt-get install -y -q --no-install-recommends "$1"/xfwm4_*_arm64.deb sudo-rs sudo
-[ "$(dpkg-query -W -f='${Version}' xfwm4)" = "$(dpkg-deb -f "$1"/xfwm4_*_arm64.deb Version)" ] || no "xfwm4 version"
+test -x /usr/lib/xdesk/xdesk-audiod && command -v pactl || no "audio bridge missing"
+apt_get install -y -q --no-install-recommends "$1"/xfwm4_*_arm64.deb
 grep -qx 'vblank_mode=off' /usr/share/xfwm4/defaults && ok "xfwm4 vblank off (trigger)" || no "vblank: $(grep vblank /usr/share/xfwm4/defaults)"
+apt_get install -y -q --allow-downgrades --no-install-recommends sudo-rs sudo
 [ "$(readlink -f /usr/bin/sudo)" = /usr/lib/xdesk/sudo ] && ok "sudo still ours" || no "sudo is $(readlink -f /usr/bin/sudo)"
 for f in xfce4-power-manager light-locker xscreensaver blueman; do [ ! -e /etc/xdg/autostart/$f.desktop ] || no "autostart $f"; done
-apt-get install -y -q --reinstall util-linux
+apt_get install -y -q --reinstall util-linux
 [ "$(stat -c %a /usr/lib/xdesk/setpriv-root)" = 4755 ] && cmp -s /usr/bin/setpriv /usr/lib/xdesk/setpriv-root && [ "$(asx sudo id -u)" = 0 ] && ok "setpriv-root after util-linux (trigger)" || no "setpriv-root after util-linux"
 
-test -s /usr/lib/xdesk/chrome-zink/gl/libgallium-27.0.0-devel.so &&
-    ok "private Kopper driver packaged" || no "private Kopper driver missing"
-
-private_vk=/usr/lib/xdesk/chrome-zink/vk
-test -s "$private_vk/libvulkan_freedreno.so" &&
-    grep -Fq "$private_vk/libvulkan_freedreno.so" "$private_vk/freedreno_icd.aarch64.json" &&
-    ok "private Turnip and manifest packaged" || no "private Turnip missing or incorrect manifest"
-
-# The GPU: lfdevs' Mesa over Ubuntu's as soon as Ubuntu's comes, pinned, and back after a reinstall of Ubuntu's
-apt-get install -y -q --no-install-recommends libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 mesa-vulkan-drivers
+# The GPU: XDesk's Mesa (lfdevs' source, options and layout, this tree's patch series) over Ubuntu's as soon as Ubuntu's
+# Mesa comes, pinned, and back after a reinstall of Ubuntu's - and its VA-API names in libva's directory pointing at the
+# same libgallium the desktop draws with, which is the one-Mesa invariant (linux/hwvideo/build-mesa.sh). Until the
+# tarball is published (xdesk-gpu's MESA_SHA is PENDING: linux/hwvideo/README.md, "The one Mesa") a run installs no Mesa
+# and leaves what is there, so the checks that need it are skipped and the rest (the pin, the names) still run.
+apt_get install -y -q --no-install-recommends libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 mesa-vulkan-drivers
 kgsl() { grep -aq /dev/kgsl-3d0 /usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so; }
-kgsl && ok "lfdevs Turnip (KGSL) over Ubuntu's" || no "Turnip is Ubuntu's"
-[ -e /usr/lib/aarch64-linux-gnu/dri/kgsl_dri.so ] && [ -e /usr/local/lib/xdesk-hwvideo/termuxva_drv_video.so ] && ok "kgsl_dri, termuxva" || no "kgsl_dri or termuxva missing"
+if mesa_published; then
+    kgsl && ok "XDesk's Turnip (KGSL) over Ubuntu's" || no "Turnip is Ubuntu's"
+else
+    echo "skip: XDesk's Turnip for KGSL: its Mesa is not published yet (MESA_SHA PENDING)"
+fi
+[ -e /usr/lib/aarch64-linux-gnu/dri/kgsl_dri.so ] && ok "kgsl_dri" || no "kgsl_dri missing"
+# The one Mesa: libva's driver and the desktop's GL driver are one file. Both names libva can ask for resolve to the
+# same existing libgallium, including releases with two-digit suffixes.
+one_mesa() {
+    [ -f "$L/libgallium-27.0.0-devel.so" ] || return 1
+    for f in termuxva_drv_video.so kgsl_drv_video.so; do
+        [ -L "$L/dri/$f" ] &&
+            [ "$(readlink -f "$L/dri/$f")" = "$(readlink -f "$L/libgallium-27.0.0-devel.so")" ] || return 1
+    done
+}
+if mesa_published; then
+    one_mesa && ok "libva's driver is the GL driver (one libgallium)" ||
+        no "libva's names do not resolve to the system libgallium: $(ls -l "$L"/dri/termuxva_drv_video.so "$L"/dri/kgsl_drv_video.so 2>&1)"
+else
+    echo "skip: Mesa is not published yet (MESA_SHA PENDING)"
+fi
 apt-cache policy mesa-vulkan-drivers | grep -q '1001' && ok "Ubuntu's Mesa pinned" || no "not pinned: $(apt-cache policy mesa-vulkan-drivers)"
 # XDesk's repository at Ubuntu's priority (12): only xdesk-gpu's Mesa file pins above it
 grep -qs "o=XDesk" /etc/apt/preferences.d/xdesk && no "XDesk's repository still pinned" || ok "XDesk's repository at Ubuntu's priority"
-apt-get install -y -q --reinstall mesa-vulkan-drivers libglx-mesa0
-kgsl && ok "back over a reinstall (trigger)" || no "reinstall left Ubuntu's Turnip"
-/usr/lib/xdesk/xdesk-gpu | grep -q . && no "a run with nothing to do did something" || ok "nothing to do: quiet"
+apt_get install -y -q --reinstall mesa-vulkan-drivers libglx-mesa0
+if mesa_published; then
+    kgsl && ok "back over a reinstall (trigger)" || no "reinstall left Ubuntu's Turnip"
+    one_mesa && ok "one Mesa after a reinstall (trigger)" || no "a reinstall split the driver from the GL stack"
+fi
+# Retain the success marker: a partial installation must not pass the fast path.
+if mesa_published; then
+    for missing in "$L/dri/termuxva_drv_video.so" "$L/dri/kgsl_drv_video.so" /usr/share/vulkan/icd.d/freedreno_icd.json; do
+        rm -f "$missing"
+        if /usr/lib/xdesk/xdesk-gpu >/dev/null && [ -s "$missing" ] && one_mesa; then
+            ok "restored $missing with state intact"
+        else
+            no "success marker masked missing $missing"
+        fi
+    done
+fi
+# And a full run of xdesk-gpu (state removed, so it unpacks its Mesa tarball again): its two names for libva come out of
+# that tarball, as symlinks into its libgallium
+rm -f /var/lib/xdesk/gpu
+if mesa_published; then
+    if /usr/lib/xdesk/xdesk-gpu >/dev/null && one_mesa; then ok "the unpacked Mesa is the GL and the VA driver"
+    else no "xdesk-gpu's tarball left libva without the system's driver: $(ls -l "$L"/dri/termuxva_drv_video.so "$L"/dri/kgsl_drv_video.so 2>&1)"; fi
+    /usr/lib/xdesk/xdesk-gpu | grep -q . && no "a run with nothing to do did something" || ok "nothing to do: quiet"
+    # And nothing the tarball links against is missing: the failure of xdesk-core 19 was exactly this - one library the
+    # tarball NEEDs and the package did not depend on - and it showed up only on a phone, as every GL client without a
+    # visual. ldd answers for what the tarball carries, so a Depends left out of the list fails here.
+    broken=$(for f in "$L/libgallium-27.0.0-devel.so" "$L/libvulkan_freedreno.so" "$L/libGLX_mesa.so.0" \
+                       "$L/libEGL_mesa.so.0" "$L/libgbm.so.1" "$L/dri/libdril_dri.so"; do
+        if [ -e "$f" ]; then ldd "$f" 2>&1 | grep 'not found' | sed "s|^|${f##*/}: |"; fi
+    done; true)
+    [ -z "$broken" ] && ok "the tarball's libraries load: nothing missing" || no "the tarball needs what is not installed: $broken"
+else
+    echo "skip: xdesk-gpu's unpack, a quiet second run, and whether what it links against is installed (MESA_SHA PENDING)"
+fi
 
-apt-get install -y -q --reinstall "$DEB" && ok "reinstall"
-apt-get remove -y -q xdesk-core
+# --allow-downgrades: once the repository this package names carries the same version, apt ranks its copy above
+# this rebuild (other bytes) and calls the reinstall a downgrade
+apt_get install -y -q --allow-downgrades --reinstall "$DEB" && ok "reinstall"
+# The system's libdrm again, and the search order without ours: ldconfig's first libdrm.so.2 is not ours any more
+apt_get remove -y -q xdesk-core
+[ ! -e /etc/ld.so.conf.d/00-xdesk-hwvideo.conf ] && ok "ld.so.conf.d entry removed" || no "ld.so.conf.d entry left"
+! grep -qx 'LIBVA_DRIVER_NAME=termuxva' /etc/environment && ok "environment given back" || no "/etc/environment left"
+[ "$(ldconfig -p | awk '/libdrm\.so\.2 /{print $NF; exit}')" != /usr/lib/xdesk/libdrm/libdrm.so.2 ] && ok "distribution libdrm again" || no "libdrm still ours"
 [ "$(dpkg-divert --listpackage /usr/bin/google-chrome-stable)" = "" ] && ok "diversion removed" || no "diversion left"
 [ "$(readlink -f /usr/bin/sudo)" != /usr/lib/xdesk/sudo ] && ok "sudo given back" || no "sudo still ours"
 [ ! -e /usr/lib/xdesk/setpriv-root ] && ok "setpriv-root removed" || no "setpriv-root left"

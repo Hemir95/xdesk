@@ -278,6 +278,14 @@ public final class AudioRoute {
         return o != null ? o.shortLabel : context.getString(R.string.xd_audio_short_system);
     }
 
+    int nativeFrames() {
+        try {
+            return Integer.parseInt(audio.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER));
+        } catch (NullPointerException | NumberFormatException e) {
+            return 0;
+        }
+    }
+
     /** 给 AudioPlayer：null 表示走系统默认。 */
     AudioDeviceInfo playerDevice() {
         Output o = activeOutput();

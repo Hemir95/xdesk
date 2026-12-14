@@ -5,7 +5,7 @@
 # Only xdesk-core, from XDesk's repository alone, so a check costs a dpkg query and an update a small download; the
 # rest of the system (Ubuntu, Mesa) is the user's apt upgrade. A newer app may need a newer xdesk-core, never the
 # other way: xdesk-core does not know the app's version.
-NEED=13    # = Version in linux/packages/xdesk-core/DEBIAN/control when this app needs it
+NEED=41    # = Version in linux/packages/xdesk-core/DEBIAN/control when this app needs it
 SRC=/etc/apt/sources.list.d/xdesk.sources
 KEY=/usr/share/keyrings/xdesk-archive.asc
 REPO_URL=https://n2ray.github.io/xdesk-apt
@@ -39,8 +39,15 @@ echo "xdesk-update: xdesk-core ${have:-not installed}, this app needs $NEED"
 trap 'rm -f /tmp/xdesk-updating' EXIT
 opts="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 # XDesk's repository alone first; a new xdesk-core that needs newer Ubuntu packages takes the full update
-apt-get update -o Dir::Etc::SourceList="$SRC" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0 &&
+if apt-get update -o Dir::Etc::SourceList="$SRC" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0; then
+    # A development APK can be ahead of the repository. Avoid a full Ubuntu refresh in that case.
+    candidate=$(LC_ALL=C apt-cache policy xdesk-core | awk '/Candidate:/ {print $2; exit}')
+    if [ -n "$candidate" ] && [ "$candidate" != "(none)" ] && dpkg --compare-versions "$candidate" lt "$NEED"; then
+        echo "xdesk-update: repository offers $candidate, keeping the installed desktop"
+        exit 1
+    fi
     apt-get install -y $opts xdesk-core && core_ok "$(core_state)" && exit 0
+fi
 apt-get update && apt-get install -y $opts xdesk-core && core_ok "$(core_state)"
 exit $?
 

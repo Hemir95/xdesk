@@ -74,6 +74,7 @@ final class BuiltinLinux {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     final File base, rootfs, home, cache;
+    private AudioSink linuxAudio;
     private volatile State state;
     private volatile String progress, error;
     private volatile boolean busy;
@@ -429,7 +430,14 @@ final class BuiltinLinux {
         x.environment().put("CLASSPATH", ai.sourceDir);
         x.environment().put("TMPDIR", tmp.getPath());
         x.environment().put("XKB_CONFIG_ROOT", new File(rootfs, "usr/share/X11/xkb").getPath());
-        x.environment().put("XDESK_AUDIO_SOCKET", new File(tmp, "xdesk-audio").getPath());
+        x.environment().put("XDESK_BURROW_IPC", new File(tmp, ".burrow-ipc").getPath());
+        // Old images can start offline before apt has delivered the new guest daemon.
+        boolean pipewire = new File(rootfs, "usr/lib/xdesk/xdesk-audiod").isFile()
+                && new File(rootfs, "usr/bin/pipewire-pulse").exists()
+                && new File(rootfs, "usr/bin/wireplumber").exists()
+                && new File(rootfs, "usr/bin/pipewire").exists();
+        if (pipewire) new File(tmp, "runtime-xdesk/xdesk-audio.sock").delete();
+        if (!pipewire) x.environment().put("XDESK_AUDIO_SOCKET", new File(tmp, "xdesk-audio").getPath());
         // Its programs for XDesk's launcher (XWindows, BuiltinApps): read from the system's files, opened in it
         writeAsset("xdesk-launch");
         x.environment().put("XDESK_BUILTIN_ROOT", rootfs.getPath());
@@ -457,11 +465,20 @@ final class BuiltinLinux {
         writeAsset("xdesk-session");
         // The desktop runs as xdesk (xdesk-asuser says how; sudo comes with xdesk-core)
         writeAsset("xdesk-asuser");
-        ProcessBuilder s = new ProcessBuilder(containerCmd("/usr/local/bin/xdesk-session", "XDESK_APPS_ONLY=" + (appsOnly ? 1 : 0)));
+        ProcessBuilder s = new ProcessBuilder(containerCmd("/usr/local/bin/xdesk-session",
+                "XDESK_PIPEWIRE=" + (pipewire ? 1 : 0), "XDESK_APPS_ONLY=" + (appsOnly ? 1 : 0)));
         s.environment().remove("LD_PRELOAD");
         s.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(new File(logDir(), "session.log")));
         appendLog("starting the session (gpu " + gpu + ")");
         Process sp = s.start();
+        if (pipewire) {
+            AudioSink sink = new AudioSink(new File(tmp, "runtime-xdesk/xdesk-audio.sock"), AudioRoute.get(c));
+            linuxAudio = sink;
+            new Thread(() -> {
+                try { sp.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                finally { sink.close(); }
+            }, "xdesk-linux-audio-session").start();
+        }
         Thread.sleep(1500);
         if (!sp.isAlive()) {
             fail(c.getString(R.string.xd_bl_session_failed, sp.exitValue()), null);
@@ -514,6 +531,22 @@ final class BuiltinLinux {
         // -B: walked like the rootfs, so absolute symlinks in home are guest paths (with -b the kernel
         // resolves them against the host root)
         cmd.add("-B"); cmd.add(home.getPath() + ":/home/xdesk");
+        if (PHONE_STORAGE_SCRIPTS.contains(script) && DriBindings.phoneGpu()) {
+            try (InputStream dri = c.getAssets().open("linux/prepare-dri.sh")) {
+                CharTree chars = new CharTree(new File(rootfs, "tmp"));
+                List<String> bindings = new ArrayList<>();
+                DriBindings.add(bindings, base, home, dri, chars);
+                cmd.add("-B"); cmd.add(chars.directory().getPath() + ":/sys/dev/char");
+                cmd.addAll(bindings);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("GPU node preparation interrupted", e);
+            } catch (IOException e) {
+                Log.w(TAG, "GPU discovery unavailable", e);
+            }
+        }
+        if ("/usr/local/bin/xdesk-session".equals(script)
+                && new File(home, ".config/burrow/robust-desktop").isFile()) cmd.add("--robust");
         boolean phoneStorage = PHONE_STORAGE_SCRIPTS.contains(script) && PhoneStorage.bind(cmd, rootfs);
         cmd.add("-w"); cmd.add("/root");
         cmd.add("--");
@@ -691,6 +724,10 @@ final class BuiltinLinux {
      * stopping).
      */
     private void stopNow(boolean keepSsh) {
+        if (linuxAudio != null) {
+            linuxAudio.close();
+            linuxAudio = null;
+        }
         List<Integer> pids = ours(keepSsh);
         if (pids.isEmpty()) return;
         appendLog("stopping " + pids.size() + " processes" + (keepSsh ? " (SSH kept)" : ""));

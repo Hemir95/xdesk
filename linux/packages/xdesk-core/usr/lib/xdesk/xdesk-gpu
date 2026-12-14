@@ -1,23 +1,29 @@
 #!/bin/sh
 # XDesk's built-in Ubuntu (xdesk-core): the GPU drivers for an Adreno under Android, over Ubuntu's own.
-#   Mesa: lfdevs' build (Turnip and Freedreno on KGSL, Zink; https://github.com/lfdevs/mesa-for-android-container),
-#         unpacked over Ubuntu's Mesa packages, which are pinned to the version installed so an upgrade does not
-#         take it back (a pin, not apt-mark hold: this runs under dpkg, whose lock apt-mark would need). Ubuntu's Mesa
-#         cannot drive an Adreno here (no KGSL; tested 2026-11-23), and packaging lfdevs' tree ourselves costs more
-#         than this (owner, 23 November).
-#   termuxva: the VA-API driver Chrome's hardware video goes through (XDesk's build of lfdevs/termux-va).
-# What is installed is recorded in /var/lib/xdesk/gpu; a run does something only when that differs from the
-# versions below or when a package put its own files back (dpkg triggers this: xdesk-core's "triggers").
+#   Mesa: XDesk's build of lfdevs' tree (Turnip and Freedreno on KGSL, Zink, GLES, GBM, the VA-API bridge; lfdevs'
+#         source commit b84f02a451, the one their mesa-27.0.0-devel-20261025-r2 tarball is), with this tree's patches
+#         (linux/hwvideo/mesa-patches: the desktop's GL is zink, and lfdevs' zink as it ships crashes Chrome and mpv
+#         here; the VA bridge's X11 and AHardwareBuffer paths; the h264/av1 decoder fixes). Built and listed by
+#         linux/hwvideo/build-mesa.sh, which also says which patches and why. Unpacked over Ubuntu's Mesa packages,
+#         which are pinned to the version installed so an upgrade does not take it back (a pin, not apt-mark hold: this
+#         runs under dpkg, whose lock apt-mark would need). Ubuntu's Mesa cannot drive an Adreno here (no KGSL; tested
+#         2026-11-23).
+# That tarball is the whole GPU stack, and the only one: GL, EGL/GLES, GBM, Vulkan (Turnip) and VA-API - libva's driver
+# in its own directory is a symlink into the same libgallium (dri/termuxva_drv_video.so, dri/kgsl_drv_video.so), so a
+# program's decoder and its GL driver are one build of one Mesa for the desktop and individual apps.
+# What is installed is recorded in /var/lib/xdesk/gpu; a run does something only when that differs from the version
+# below or when a package put its own files back (dpkg triggers this: xdesk-core's "triggers").
 # A new version: change it here, raise xdesk-core's version and the app's NEED (xdesk-update).
-# Run by xdesk-core's postinst and trigger, and at each start by xdesk-update; no network leaves things as they are.
+# Run by xdesk-core's postinst and trigger, and at each start by xdesk-update. No network leaves the system's own Mesa
+# in place, and the run says so with a non-zero exit: the package's own steps ignore it (an offline upgrade keeps what
+# the system has), xdesk-update makes it a failed first install (there is no desktop to fall back on yet).
 set -u
-MESA_ID=lfdevs-27.0.0-devel-20261025-r2
-MESA_URL=https://github.com/lfdevs/mesa-for-android-container/releases/download/mesa-27.0.0-devel-20261025-r2/mesa-for-android-container_27.0.0-devel-20261025-r2_ubuntu_resolute_arm64.tar.gz
-MESA_SHA=4798c8e3b6063142b6d484b85cb91e30b97eff8833efde32655f9a6e0e8a929c
-VA_ID=b67039566476
-VA_URL=https://github.com/n2ray/mesa-for-android-container/releases/download/xdesk-2026-11-22-b67039566476/termuxva_drv_video.so
-VA_SHA=9299ac1978dd2b0c6f36ed4748a19109552375882eef460db3a0ef5c7de2c14b
-VA_DIR=/usr/local/lib/xdesk-hwvideo    # where xdesk-session looks for it (Chrome's environment)
+# Our Mesa: the tarball linux/hwvideo/build-mesa.sh builds (lfdevs' source, options and file list, plus the patches),
+# published as a release of XDesk's fork of their repository. MESA_SHA is that release's sha256sums.txt; until it is
+# filled in nothing is installed (linux/hwvideo/README.md, "The one Mesa", says how to publish).
+MESA_ID=2026-12-09-b84f02a451-xdesk26
+MESA_URL=https://github.com/n2ray/mesa-for-android-container/releases/download/xdesk-mesa-2026-12-09-b84f02a451-xdesk26/mesa-for-android-container_27.0.0-devel-20261025-r2-xdesk26_ubuntu_resolute_arm64.tar.gz
+MESA_SHA=a998234a07401dff274aedd690d34e31c413d766c8b491d12d968e4770aebc7a
 
 L=/usr/lib/aarch64-linux-gnu
 STATE=/var/lib/xdesk/gpu
@@ -26,7 +32,7 @@ HELD="libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 mesa-vulkan-drivers mesa
 PIN=/etc/apt/preferences.d/xdesk-mesa
 mkdir -p "$(dirname "$STATE")" "$CACHE"
 
-# Ubuntu's Mesa packages stay at the version installed (their files are lfdevs'): written when it changes
+# Ubuntu's Mesa packages stay at the version installed (their files are the tarball's): written when it changes
 pins=$(for p in $HELD; do
     v=$(dpkg-query -W -f='${Status} ${Version}' "$p" 2>/dev/null | sed -n 's/^[a-z]* ok installed //p')
     [ -n "$v" ] && printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "$p" "$v"
@@ -37,31 +43,30 @@ $pins"
     [ "$(cat "$PIN" 2>/dev/null)" = "$new" ] || printf '%s\n' "$new" > "$PIN"
 fi
 
-# The old manifest and Ubuntu's name can both point to the same Turnip driver.
+# The tarball names its Turnip ICD freedreno_icd.aarch64.json, Ubuntu's mesa-vulkan-drivers names one freedreno_icd.json:
+# both load the same libvulkan_freedreno.so, and the loader then lists the GPU twice (Blender, Steam, vulkaninfo). One
+# file, at Ubuntu's name; done on every run, before the "nothing changed" exit, so a system unpacked earlier is fixed too.
 ICD=/usr/share/vulkan/icd.d
-normalize_icd() {
-    [ ! -s "$ICD/freedreno_icd.aarch64.json" ] ||
-        mv -f "$ICD/freedreno_icd.aarch64.json" "$ICD/freedreno_icd.json"
-}
-normalize_icd
-# A failed or partial unpack must not become the next run's known-good state.
-drivers_ready() {
-    for f in "$L/libvulkan_freedreno.so" "$L/dri/kgsl_dri.so" "$L/libGLX_mesa.so.0" \
-             "$ICD/freedreno_icd.json" "$VA_DIR/termuxva_drv_video.so"; do
-        [ -s "$f" ] || return 1
-    done
-    [ "$(cat "$VA_DIR/revision" 2>/dev/null)" = "$VA_ID" ]
-}
+unduplicate() { [ ! -e "$ICD/freedreno_icd.aarch64.json" ] || mv -f "$ICD/freedreno_icd.aarch64.json" "$ICD/freedreno_icd.json"; }
+unduplicate
 
 # What the system has now: each driver file's size and time (a package that puts its own back changes them)
+# The GL loader, libva aliases and Vulkan manifest can be replaced independently.
+drivers_ready() {
+    gallium=$L/libgallium-27.0.0-devel.so
+    [ -s "$L/libvulkan_freedreno.so" ] && [ -s "$L/libGLX_mesa.so.0" ] && [ -s "$L/dri/kgsl_dri.so" ] &&
+        [ -s "$gallium" ] && [ -s "$ICD/freedreno_icd.json" ] &&
+        [ "$L/dri/termuxva_drv_video.so" -ef "$gallium" ] &&
+        [ "$L/dri/kgsl_drv_video.so" -ef "$gallium" ]
+}
 stamp() {
-    for f in $ICD/freedreno_icd.json $L/libvulkan_freedreno.so $L/dri/kgsl_dri.so $L/libGLX_mesa.so.0 $VA_DIR/termuxva_drv_video.so; do
+    for f in $L/libvulkan_freedreno.so $L/dri/kgsl_dri.so $L/libGLX_mesa.so.0 \
+             $L/libgallium-27.0.0-devel.so $ICD/freedreno_icd.json; do
         stat -L -c '%n %s %Y' "$f" 2>/dev/null || echo "$f missing"
     done
 }
-want="mesa $MESA_ID
-va $VA_ID"
-if [ -f "$STATE" ] && drivers_ready && [ "$(sed -n '1,2p' "$STATE")" = "$want" ] && [ "$(sed '1,2d' "$STATE")" = "$(stamp)" ]; then
+want="mesa $MESA_ID"
+if [ -f "$STATE" ] && drivers_ready && [ "$(sed -n '1p' "$STATE")" = "$want" ] && [ "$(sed '1d' "$STATE")" = "$(stamp)" ]; then
     exit 0
 fi
 
@@ -74,21 +79,44 @@ get() {  # url sha256 file: the cached copy if it is the right one, else downloa
 }
 
 ok=1
-if get "$MESA_URL" "$MESA_SHA" "$CACHE/mesa-$MESA_ID.tar.gz"; then
-    tar -xzf "$CACHE/mesa-$MESA_ID.tar.gz" -C / && ldconfig || ok=0
+if [ "$MESA_SHA" = PENDING ]; then
+    # Not published yet (linux/hwvideo/README.md, "The system Mesa"): nothing is unpacked, so a system that has a
+    # working Mesa keeps it; the state file goes, and the next start tries again.
+    echo "xdesk-gpu: MESA_SHA is not filled in yet: no Mesa installed (linux/hwvideo/README.md)" >&2
+    ok=0
+elif get "$MESA_URL" "$MESA_SHA" "$CACHE/mesa-$MESA_ID.tar.gz"; then
+    # Unpacked over the whole system, libva's directory included: dri/termuxva_drv_video.so and dri/kgsl_drv_video.so
+    # are the tarball's own symlinks into its libgallium, which is the point - the decoder and the GL driver are one
+    # file, and libva loading it adds nothing to the process that the desktop's GL has not already loaded.
+    tar -xzf "$CACHE/mesa-$MESA_ID.tar.gz" -C / && ldconfig && unduplicate || ok=0
+    # What the tarball links against has to be on the system already: it is not a package, so xdesk-core's Depends is
+    # what installs it (linux/hwvideo/mesa-needs-packages.sh derives that list). A system that still lacks one has GL
+    # clients without a visual and no reason in any log - say it here, at the unpack, and do not call the Mesa in place:
+    # a driver that can not load is not installed either.
+    for f in "$L/libgallium-27.0.0-devel.so" "$L/libvulkan_freedreno.so"; do
+        if [ ! -e "$f" ]; then
+            ok=0
+            echo "xdesk-gpu: ${f##*/} is missing after the unpack" >&2
+            continue
+        fi
+        lacking=$(ldd "$f" 2>/dev/null | sed -n 's/^[[:space:]]*\([^ ]*\) => not found$/\1/p' | tr '\n' ' ')
+        if [ -n "$lacking" ]; then
+            ok=0
+            echo "xdesk-gpu: ${f##*/} needs what is not installed: ${lacking% } - xdesk-core's Depends should have (raise it, or install them)" >&2
+        fi
+    done
     # Only the one wanted: an older download goes
     for f in "$CACHE"/mesa-*.tar.gz; do [ "$f" = "$CACHE/mesa-$MESA_ID.tar.gz" ] || rm -f "$f"; done
 else ok=0; fi
-if get "$VA_URL" "$VA_SHA" "$CACHE/termuxva-$VA_ID.so"; then
-    install -D -m 755 "$CACHE/termuxva-$VA_ID.so" "$VA_DIR/termuxva_drv_video.so" && echo "$VA_ID" > "$VA_DIR/revision" || ok=0
-    for f in "$CACHE"/termuxva-*.so; do [ "$f" = "$CACHE/termuxva-$VA_ID.so" ] || rm -f "$f"; done
-else ok=0; fi
-normalize_icd || ok=0
 if [ $ok = 1 ] && drivers_ready; then
     printf '%s\n%s\n' "$want" "$(stamp)" > "$STATE"
-    echo "xdesk-gpu: $MESA_ID, termuxva $VA_ID"
-else
-    echo "xdesk-gpu: incomplete driver installation, retrying next start" >&2
-    rm -f "$STATE"    # the next run tries again
+    echo "xdesk-gpu: $MESA_ID"
+    exit 0
 fi
-exit 0
+rm -f "$STATE"    # the next run tries again
+# Not having this Mesa is a start that keeps what the system has (an older Mesa, Ubuntu's own) - but a system the app
+# has not finished installing (it writes .xdesk-ok after this, xdesk-update) has nothing to keep, and there the reason
+# above is the install's failure, retried when the network is back.
+[ -e /.xdesk-ok ] && exit 0
+echo "xdesk-gpu: $MESA_ID is not installed: the install fails, the next start tries again" >&2
+exit 1
