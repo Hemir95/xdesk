@@ -5,7 +5,7 @@
 # Only xdesk-core, from XDesk's repository alone, so a check costs a dpkg query and an update a small download; the
 # rest of the system (Ubuntu, Mesa) is the user's apt upgrade. A newer app may need a newer xdesk-core, never the
 # other way: xdesk-core does not know the app's version.
-NEED=12    # = Version in linux/packages/xdesk-core/DEBIAN/control when this app needs it
+NEED=13    # = Version in linux/packages/xdesk-core/DEBIAN/control when this app needs it
 SRC=/etc/apt/sources.list.d/xdesk.sources
 KEY=/usr/share/keyrings/xdesk-archive.asc
 REPO_URL=https://n2ray.github.io/xdesk-apt
@@ -28,8 +28,11 @@ rm -f /tmp/xdesk.sources
 # The GPU drivers as xdesk-core wants them (quick when they are: a few stats; a download failed before tries again)
 [ -x /usr/lib/xdesk/xdesk-gpu ] && /usr/lib/xdesk/xdesk-gpu
 
-have=$(dpkg-query -W -f='${Version}' xdesk-core 2>/dev/null)
-[ -n "$have" ] && dpkg --compare-versions "$have" ge "$NEED" && exit 0
+# An interrupted upgrade can have the target version without a configured package.
+core_state() { dpkg-query -W -f='${db:Status-Status} ${Version}' xdesk-core 2>/dev/null; }
+core_ok() { [ "${1%% *}" = installed ] && dpkg --compare-versions "${1#* }" ge "$NEED"; }
+have=$(core_state)
+core_ok "$have" && exit 0
 echo "xdesk-update: xdesk-core ${have:-not installed}, this app needs $NEED"
 
 : > /tmp/xdesk-updating    # the app shows "updating the system" while this is there
@@ -37,8 +40,8 @@ trap 'rm -f /tmp/xdesk-updating' EXIT
 opts="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
 # XDesk's repository alone first; a new xdesk-core that needs newer Ubuntu packages takes the full update
 apt-get update -o Dir::Etc::SourceList="$SRC" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0 &&
-    apt-get install -y $opts xdesk-core && exit 0
-apt-get update && apt-get install -y $opts xdesk-core
+    apt-get install -y $opts xdesk-core && core_ok "$(core_state)" && exit 0
+apt-get update && apt-get install -y $opts xdesk-core && core_ok "$(core_state)"
 exit $?
 
 # XDesk's repository key (linux/apt/xdesk-archive.asc) goes below this line when there is one

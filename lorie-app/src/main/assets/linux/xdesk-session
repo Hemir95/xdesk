@@ -28,6 +28,8 @@ else
     export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
 fi
 # Firefox's sandboxes need namespaces the container does not have
+# Android can deny Firefox a read-only reopen of a memfd through /proc/self/fd.
+export MOZ_SHM_NO_SEALS=1
 export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
 
 # Chromium (apt install chromium), read by Debian's launcher: no sandbox (no namespaces either). On the GPU, ANGLE

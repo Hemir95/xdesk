@@ -37,15 +37,31 @@ $pins"
     [ "$(cat "$PIN" 2>/dev/null)" = "$new" ] || printf '%s\n' "$new" > "$PIN"
 fi
 
+# The old manifest and Ubuntu's name can both point to the same Turnip driver.
+ICD=/usr/share/vulkan/icd.d
+normalize_icd() {
+    [ ! -s "$ICD/freedreno_icd.aarch64.json" ] ||
+        mv -f "$ICD/freedreno_icd.aarch64.json" "$ICD/freedreno_icd.json"
+}
+normalize_icd
+# A failed or partial unpack must not become the next run's known-good state.
+drivers_ready() {
+    for f in "$L/libvulkan_freedreno.so" "$L/dri/kgsl_dri.so" "$L/libGLX_mesa.so.0" \
+             "$ICD/freedreno_icd.json" "$VA_DIR/termuxva_drv_video.so"; do
+        [ -s "$f" ] || return 1
+    done
+    [ "$(cat "$VA_DIR/revision" 2>/dev/null)" = "$VA_ID" ]
+}
+
 # What the system has now: each driver file's size and time (a package that puts its own back changes them)
 stamp() {
-    for f in $L/libvulkan_freedreno.so $L/dri/kgsl_dri.so $L/libGLX_mesa.so.0 $VA_DIR/termuxva_drv_video.so; do
+    for f in $ICD/freedreno_icd.json $L/libvulkan_freedreno.so $L/dri/kgsl_dri.so $L/libGLX_mesa.so.0 $VA_DIR/termuxva_drv_video.so; do
         stat -L -c '%n %s %Y' "$f" 2>/dev/null || echo "$f missing"
     done
 }
 want="mesa $MESA_ID
 va $VA_ID"
-if [ -f "$STATE" ] && [ "$(sed -n '1,2p' "$STATE")" = "$want" ] && [ "$(sed '1,2d' "$STATE")" = "$(stamp)" ]; then
+if [ -f "$STATE" ] && drivers_ready && [ "$(sed -n '1,2p' "$STATE")" = "$want" ] && [ "$(sed '1,2d' "$STATE")" = "$(stamp)" ]; then
     exit 0
 fi
 
@@ -67,10 +83,12 @@ if get "$VA_URL" "$VA_SHA" "$CACHE/termuxva-$VA_ID.so"; then
     install -D -m 755 "$CACHE/termuxva-$VA_ID.so" "$VA_DIR/termuxva_drv_video.so" && echo "$VA_ID" > "$VA_DIR/revision" || ok=0
     for f in "$CACHE"/termuxva-*.so; do [ "$f" = "$CACHE/termuxva-$VA_ID.so" ] || rm -f "$f"; done
 else ok=0; fi
-if [ $ok = 1 ]; then
+normalize_icd || ok=0
+if [ $ok = 1 ] && drivers_ready; then
     printf '%s\n%s\n' "$want" "$(stamp)" > "$STATE"
     echo "xdesk-gpu: $MESA_ID, termuxva $VA_ID"
 else
+    echo "xdesk-gpu: incomplete driver installation, retrying next start" >&2
     rm -f "$STATE"    # the next run tries again
 fi
 exit 0
