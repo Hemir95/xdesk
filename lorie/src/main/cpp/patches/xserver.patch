@@ -85,7 +85,10 @@
          InputThreadInit();
  
 +++ ./exa/exa_unaccel.c
-@@ -384,10 +384,10 @@
+@@ -381,16 +381,16 @@
+
+         exaGetDrawableDeltas(&pWin->drawable, pPixmap, &xoff, &yoff);
+         RegionTranslate(prgnSrc, xoff, yoff);
 -        pExaScr->prepare_access_reg(pPixmap, EXA_PREPARE_SRC, prgnSrc);
 +        pExaScr->prepare_access_reg(pPixmap, EXA_PREPARE_DEST, prgnSrc);
          RegionTranslate(prgnSrc, -xoff, -yoff);
@@ -99,6 +102,9 @@
      swap(pExaScr, pScreen, CopyWindow);
 -    exaFinishAccess(pDrawable, EXA_PREPARE_SRC);
 +    exaFinishAccess(pDrawable, EXA_PREPARE_DEST);
+     EXA_POST_FALLBACK(pScreen);
+ }
+
 +++ ./include/os.h
 @@ -557,6 +557,10 @@
  extern _X_EXPORT void

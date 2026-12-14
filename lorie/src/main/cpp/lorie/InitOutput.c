@@ -42,6 +42,11 @@
 #include "exa.h"
 #include "drm_fourcc.h"
 #include "opaque.h"
+#include "propertyst.h"
+#include "extension.h"
+#ifdef XF86VIDMODE
+#include <X11/extensions/xf86vmproto.h>
+#endif
 
 #include "lorie.h"
 
@@ -53,13 +58,15 @@ PixmapPtr todGlamorCreaRadice(ScreenPtr screen, int width, int height, int depth
 int todGlamorMaxLato(void);
 struct LorieBuffer *todGlamorRadice(void);
 void todGlamorPubblica(PixmapPtr radice, RegionPtr zona);
-void *todGlamorStaccaRadice(PixmapPtr pixmap);
+void *todGlamorStaccaRadice(ScreenPtr screen, PixmapPtr pixmap);
 void todGlamorLiberaRadice(void *radice);
 void todGlamorMisura(uint64_t muro);
+int todGlamorFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets, uint64_t *modifier);
 PixmapPtr todGlamorPixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds, CARD16 width, CARD16 height,
                                  const CARD32 *strides, const CARD32 *offsets, CARD8 depth, CARD8 bpp, CARD64 modifier);
 
 #define DRM_FORMAT_MOD_LINEAR 0
+#include "dri3-export.h"
 
 extern void android_shmem_sysv_shm_force(uint8_t enable);
 
@@ -901,6 +908,10 @@ static Bool lorieCreateScreenResources(ScreenPtr pScreen) {
     pScreen->devPrivate = todGlamorAttivo()   // tod: con glamor la radice è un AHardwareBuffer in cui disegna la GPU
         ? todGlamorCreaRadice(pScreen, pScreen->width, pScreen->height, pScreen->rootDepth)
         : pScreen->CreatePixmap(pScreen, pScreen->width, pScreen->height, pScreen->rootDepth, CREATE_PIXMAP_USAGE_LORIEBUFFER_BACKED);
+    if (!pScreen->devPrivate) {
+        // False, not FatalError: dix says "failed to create screen resources", todGlamorCreaRadice already said why.
+        return FALSE;
+    }
 
     pvfb->damage = DamageCreate(NULL, NULL, DamageReportNone, TRUE, pScreen, NULL);
     if (!pvfb->damage)
@@ -932,7 +943,7 @@ static Bool lorieCloseScreen(ScreenPtr pScreen) {
     if (todGlamorAttivo()) {
         // tod: con glamor la radice la distrugge la chiusura stessa (glamor rimette prima i suoi DestroyPixmap;
         // distruggerla qui passava per quello di MIT-SHM, già liberato). Il suo AHardwareBuffer si libera dopo.
-        void *radice = todGlamorStaccaRadice(pScreen->devPrivate);
+        void *radice = todGlamorStaccaRadice(pScreen, pScreen->devPrivate);
         Bool r;
         pScreen->CloseScreen = pvfb->CloseScreen;
         r = pScreen->CloseScreen(pScreen);
@@ -980,6 +991,15 @@ static int lorieSetPixmapVisitWindow(WindowPtr window, void *data) {
     return WT_DONTWALKCHILDREN;
 }
 
+// The monitor's physical size is the screen's: rrmonitor.c reads it off the output at every query, so the DPI xdpyinfo
+// reports is the one a toolkit reads back off the monitor (the XSETTINGS in panel-dpi.h is the other half).
+static void lorieSyncOutputSize(ScreenPtr pScreen) {
+    RROutputPtr output = RRFirstOutput(pScreen);
+
+    if (output)
+        RROutputSetPhysicalSize(output, pScreen->mmWidth, pScreen->mmHeight);
+}
+
 static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height, unused CARD32 mmWidth, unused CARD32 mmHeight) {
     PixmapPtr oldPixmap, newPixmap;
     BoxRec box = { 0, 0, width, height };
@@ -993,15 +1013,26 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
 
     SetRootClip(pScreen, ROOT_CLIP_NONE);
 
+    // The new root before the screen is resized: a size that glamor or the vetrine can not have (memory, not the
+    // texture's limit - RandR's range already stops above that) is FALSE here, which the protocol turns into BadMatch
+    // for the client that asked (xrandr --fb), and the screen stays as it was. It used to be a FatalError, and that
+    // took every client of this display down with it: they all live in the app's own process.
+    newPixmap = todGlamorAttivo()   // tod
+        ? todGlamorCreaRadice(pScreen, width, height, pScreen->rootDepth)
+        : pScreen->CreatePixmap(pScreen, width, height, pScreen->rootDepth, CREATE_PIXMAP_USAGE_LORIEBUFFER_BACKED);
+    if (!newPixmap) {
+        log(ERROR, "lorie: la radice %dx%d non si crea: la dimensione resta quella di prima", width, height);
+        SetRootClip(pScreen, ROOT_CLIP_FULL);
+        return FALSE;
+    }
+
     pScreen->root->drawable.width = pvfb->root.width = pScreen->width = width;
     pScreen->root->drawable.height = pvfb->root.height = pScreen->height = height;
     pScreen->mmWidth = ((double) (width)) * 25.4 / monitorResolution;
     pScreen->mmHeight = ((double) (height)) * 25.4 / monitorResolution;
+    lorieSyncOutputSize(pScreen);
 
     oldPixmap = pScreen->GetScreenPixmap(pScreen);
-    newPixmap = todGlamorAttivo()   // tod
-        ? todGlamorCreaRadice(pScreen, width, height, pScreen->rootDepth)
-        : pScreen->CreatePixmap(pScreen, width, height, pScreen->rootDepth, CREATE_PIXMAP_USAGE_LORIEBUFFER_BACKED);
     pScreen->SetScreenPixmap(newPixmap);
     if (pvfb->damage) {
         DamageUnregister(pvfb->damage);
@@ -1033,15 +1064,19 @@ static Bool lorieRRScreenSetSize(ScreenPtr pScreen, CARD16 width, CARD16 height,
     SetRootClip(pScreen, ROOT_CLIP_FULL);
 
     RRScreenSizeNotify(pScreen);
+    lorieVidModeUpdate(pScreen, pvfb->root.framerate);
     update_desktop_dimensions();
     pvfb->state->cursor.moved = TRUE;
 
     return TRUE;
 }
 
-static Bool lorieRRCrtcSet(unused ScreenPtr pScreen, RRCrtcPtr crtc, RRModePtr mode, int x, int y,
+static Bool lorieRRCrtcSet(ScreenPtr pScreen, RRCrtcPtr crtc, RRModePtr mode, int x, int y,
                Rotation rotation, int numOutput, RROutputPtr *outputs) {
-    return (crtc && mode) ? RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutput, outputs) : FALSE;
+    if (!crtc || !mode || !RRCrtcNotify(crtc, mode, x, y, rotation, NULL, numOutput, outputs))
+        return FALSE;
+    lorieVidModeUpdate(pScreen, pvfb->root.framerate);
+    return TRUE;
 }
 
 static Bool lorieRRGetInfo(unused ScreenPtr pScreen, Rotation *rotations) {
@@ -1078,6 +1113,14 @@ static Bool lorieRandRInit(ScreenPtr pScreen) {
         || !RROutputSetConnection(output, RR_Connected)
         || !RRCrtcNotify(crtc, mode, 0, 0, RR_Rotate_0, NULL, 1, &output))
         return FALSE;
+
+    // One screen, one output, and RandR reports it as the monitor: with no client-defined monitor, rrmonitor.c makes one
+    // per active crtc, reading the crtc's current mode and the output's physical size at every query - so it follows a
+    // resize and a DPI change with nothing to keep in step here. What it cannot guess is that this one is the primary:
+    // without it GTK4/Qt6 see a monitor that is nobody's, and _NET_WM_FULLSCREEN_MONITORS has no screen 0 to name.
+    pScrPriv->primaryOutput = output;
+    RROutputChanged(output, FALSE);
+    lorieSyncOutputSize(pScreen);
     return TRUE;
 }
 
@@ -1177,6 +1220,7 @@ static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **ar
           || !fbPictureInit(pScreen, 0, 0)
           || !(todGlamorAttivo() ? todGlamorPrepara(pScreen) || lorieWithoutGlamor(pScreen) : exaDriverInit(pScreen, &lorieExa))   // tod
           || !lorieRandRInit(pScreen)
+          || !lorieVidModeInit(pScreen, pvfb->root.framerate)
           || !miPointerInitialize(pScreen, &loriePointerSpriteFuncs, &loriePointerCursorFuncs, TRUE)
           || !fbCreateDefColormap(pScreen)
           || !present_screen_init(pScreen, &loriePresentInfo))
@@ -1219,6 +1263,7 @@ void lorieConfigureNotify(int width, int height, int framerate, int dpi, size_t 
         if (!sizeChanges) {
             pScreen->mmWidth = ((double) (pScreen->width)) * 25.4 / monitorResolution;
             pScreen->mmHeight = ((double) (pScreen->height)) * 25.4 / monitorResolution;
+            lorieSyncOutputSize(pScreen);
             // Tells clients and updates the size new connections are given
             RRScreenSizeNotify(pScreen);
         }
@@ -1236,6 +1281,7 @@ void lorieConfigureNotify(int width, int height, int framerate, int dpi, size_t 
         log(VERBOSE, "New reported framerate is %d", framerate);
         pvfb->root.framerate = framerate;
         pvfb->vblank_interval = 1000000 / pvfb->root.framerate;
+        lorieVidModeUpdate(pScreen, pvfb->root.framerate);
     }
 }
 
@@ -1268,6 +1314,14 @@ void InitOutput(ScreenInfo * screen_info, int argc, char **argv) {
     xorgGlxCreateVendor();
     lorieInitClipboard();
     lorieInitWindows();
+#ifdef XF86VIDMODE
+    if (serverGeneration == 1) {
+        static const ExtensionModule lorieExtensions[] = {
+            { lorieVidModeExtensionInit, XF86VIDMODENAME, NULL },
+        };
+        LoadExtensionList(lorieExtensions, ARRAY_SIZE(lorieExtensions), TRUE);
+    }
+#endif
 
     if (-1 == AddScreen(lorieScreenInit, argc, argv)) {
         FatalError("Couldn't add screen\n");
@@ -1549,13 +1603,15 @@ void *lorieCreatePixmap(__unused ScreenPtr pScreen, int width, int height, __unu
 
     uint8_t type = usage_hint != CREATE_PIXMAP_USAGE_LORIEBUFFER_BACKED ? LORIEBUFFER_REGULAR : pvfb->root.legacyDrawing ? LORIEBUFFER_FD : LORIEBUFFER_AHARDWAREBUFFER;
     priv->buffer = LorieBuffer_allocate(width, height, AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, type);
-    *new_fb_pitch = LorieBuffer_description(priv->buffer)->stride * 4;
-
-    LorieBuffer_lock(priv->buffer, &priv->locked);
+    // A window bigger than the GPU or the memory can hold for it: NULL here is BadAlloc for that client, where
+    // reading the buffer it does not have took the whole desktop with it (the size it asks for is the client's).
     if (!priv->buffer) {
         free(priv);
         return NULL;
     }
+    *new_fb_pitch = LorieBuffer_description(priv->buffer)->stride * 4;
+
+    LorieBuffer_lock(priv->buffer, &priv->locked);
 
     return priv;
 }
@@ -1791,9 +1847,56 @@ static int lorieGetModifiers(__unused ScreenPtr screen, uint32_t format, uint32_
     return TRUE;
 }
 
+// XDesk: DRI3 export, a pixmap's dma-buf for a client (GLX_EXT_texture_from_pixmap in a compositor). On unless
+// TERMUX_X11_DRI3_EXPORT=0; a client that gets no buffer falls back to its own copy path.
+Bool lorieDri3ExportEnabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("TERMUX_X11_DRI3_EXPORT");
+        enabled = !(e && !strcmp(e, "0"));
+    }
+    return enabled;
+}
+
+typedef int (*LorieFdsFromPixmapFn)(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets,
+                                    uint64_t *modifier);
+
+/**
+ * The export of the current drawing mode, NULL when it has none (or export is switched off). This is the seam
+ * for another mode: EXA's pixmaps live in LoriePixmapPriv's LorieBuffer, so an EXA export would move the
+ * pixmap into an AHardwareBuffer-backed LorieBuffer and hand its dma-buf out with LorieBuffer_exportDmaBuf, as
+ * glamor does; it plugs in here as a second branch, and nothing else in the request path changes.
+ */
+static LorieFdsFromPixmapFn lorieExportBackend(void) {
+    if (!lorieDri3ExportEnabled())
+        return NULL;
+    if (todGlamorAttivo())
+        return todGlamorFdsFromPixmap;
+    return NULL;
+}
+
+// DRI3 fds_from_pixmap (BufferFromPixmap, BuffersFromPixmap): returns the number of fds, 0 to refuse.
+static int lorieFdsFromPixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds, uint32_t *strides, uint32_t *offsets, uint64_t *modifier) {
+    LorieFdsFromPixmapFn exportPixmap = lorieExportBackend();
+    uint32_t fourcc;
+
+    if (!exportPixmap) {
+        log(WARN, "DRI3: export is off or not available in this drawing mode");
+        return 0;
+    }
+    if (!lorieDri3ExportFormat(pixmap->drawable.depth, pixmap->drawable.bitsPerPixel, &fourcc)) {
+        log(WARN, "DRI3: can not export a pixmap of depth %d, %d bpp", pixmap->drawable.depth, pixmap->drawable.bitsPerPixel);
+        return 0;
+    }
+    return exportPixmap(screen, pixmap, fds, strides, offsets, modifier);
+}
+
+// XDesk: no per-drawable modifiers. A compositor binding a window pixmap (BufferFromPixmap) never asks for them;
+// advertising LINEAR here makes the client's Mesa allocate its own window buffers as LINEAR dma-bufs instead of
+// XDesk's AHardwareBuffer path, and GL clients drawing that way (plasmashell) get killed.
 static dri3_screen_info_rec lorieDri3Info = {
         .version = 2,
-        .fds_from_pixmap = FalseNoop,
+        .fds_from_pixmap = lorieFdsFromPixmap,
         .pixmap_from_fds = loriePixmapFromFds,
         .get_formats = lorieGetFormats,
         .get_modifiers = lorieGetModifiers,

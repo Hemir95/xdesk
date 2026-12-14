@@ -58,7 +58,6 @@ target_include_directories(xkbcomp
         PRIVATE
         "xkbcomp"
         "libx11/include"
-        "libx11/include/X11"
         "libx11/src"
         "libx11/src/xlibi18n"
         "libxkbfile/include/X11/extensions"
@@ -69,3 +68,6 @@ target_compile_options(xkbcomp PRIVATE ${common_compile_options} "-fvisibility=h
 target_apply_patch(xkbcomp "${CMAKE_CURRENT_SOURCE_DIR}/xkbcomp" "${CMAKE_CURRENT_SOURCE_DIR}/patches/xkbcomp.patch")
 target_apply_patch(xkbfile "${CMAKE_CURRENT_SOURCE_DIR}/libxkbfile" "${CMAKE_CURRENT_SOURCE_DIR}/patches/xkbfile.patch")
 target_apply_patch(X11 "${CMAKE_CURRENT_SOURCE_DIR}/libx11" "${CMAKE_CURRENT_SOURCE_DIR}/patches/x11.patch")
+
+# Keep Xlocale.h out of the NDK's <xlocale.h> lookup on case-insensitive hosts.
+target_compile_options(xkbcomp PRIVATE "-iquote${CMAKE_CURRENT_SOURCE_DIR}/libx11/include/X11")

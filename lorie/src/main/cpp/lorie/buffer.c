@@ -24,9 +24,13 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <android/log.h>
 #include <android/sharedmem.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include "list.h"
 #include "buffer.h"
+#include "dri3-export.h"
 
 // libEGL exports this only since API 26, weak so the library still loads below that.
 __attribute__((weak)) EGLClientBuffer eglGetNativeClientBufferANDROID(const struct AHardwareBuffer* buffer);
@@ -743,4 +747,41 @@ __LIBC_HIDDEN__ int ancil_recv_fd(int sock) {
     if (recvmsg(sock, &message_header, 0) < 0) return -1;
 
     return ((int*) CMSG_DATA(cmsg))[0];
+}
+
+// XDesk: the NDK headers do not declare AHardwareBuffer_getNativeHandle (it is a platform symbol of
+// libnativewindow.so), so it is looked up by name.
+typedef const struct lorie_native_handle *(*GetNativeHandleFn)(const AHardwareBuffer *);
+
+bool LorieBuffer_exportDmaBuf(AHardwareBuffer* buffer, int* outFd, uint32_t* outStrideBytes) {
+#define fail(msg, ...) do { __android_log_print(ANDROID_LOG_ERROR, "LorieNative", "dma-buf export: " msg, ##__VA_ARGS__); goto fail; } while (0)
+#define check(cond, msg, ...) if ((cond)) fail(msg, ##__VA_ARGS__)
+    AHardwareBuffer_Desc desc = {0};
+    const struct lorie_native_handle *handle;
+    int fd = -1, dmaBuf;
+
+    // If the symbol is missing (an Android without it) the export is refused cleanly: false, no fd, the client falls back.
+    GetNativeHandleFn getNativeHandle = (GetNativeHandleFn) dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
+    check(!getNativeHandle, "AHardwareBuffer_getNativeHandle is not available");
+    if (__builtin_available(android 26, *))
+        AHardwareBuffer_describe(buffer, &desc);
+    check(desc.layers != 1, "buffer has %u layers", desc.layers);
+    // The export is told to be ARGB8888, whose byte order is B, G, R, A: no other format may pass for it.
+    check(desc.format != AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM, "buffer format %u is not B8G8R8A8", desc.format);
+    check(!lorieDri3ExportStrideValid(desc.width, desc.height, desc.stride * LORIE_DRI3_EXPORT_BYTES_PER_PIXEL),
+          "%ux%u at stride %u is not a valid layout", desc.width, desc.height, desc.stride);
+
+    handle = getNativeHandle(buffer);
+    check(!lorieNativeHandleDmaBufFd(handle, &dmaBuf), "unexpected native handle layout");
+
+    fd = fcntl(dmaBuf, F_DUPFD_CLOEXEC, 3);
+    check(fd < 0, "can not duplicate the dma-buf fd: %s", strerror(errno));
+    *outFd = fd;
+    *outStrideBytes = desc.stride * LORIE_DRI3_EXPORT_BYTES_PER_PIXEL;
+    return true;
+
+fail:
+    return false;
+#undef check
+#undef fail
 }
