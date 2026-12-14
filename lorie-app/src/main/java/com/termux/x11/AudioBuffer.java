@@ -7,7 +7,7 @@ package com.termux.x11;
  * a stream pays to not underrun.
  *
  * <ul>
- *   <li>It starts at the floor and only grows from there, so a stream that never underruns never pays more. The floor
+ *   <li>After startup it targets the floor and only grows on underruns, so a stream that never underruns never pays more. The floor
  *       is the period in flight plus two held periods, and at least one native mixer buffer
  *       (PROPERTY_OUTPUT_FRAMES_PER_BUFFER) on top of that: a wakeup that is late by one mixer quantum must not run the
  *       track dry. That is 3 periods, 16 ms, on the phone's speaker at 48 kHz.</li>
@@ -54,6 +54,20 @@ final class AudioBuffer {
         periods = capacity = floor;
     }
 
+    // Desktop startup can stall the guest for several periods while XFCE loads.
+    // Prime the larger track once, then let blocking writes drain it without a reset.
+    private static final long STARTUP_MS = 2000, STEP_MS = 1000;
+    private long warmUntil;
+    private int target;
+
+    boolean warmUp(long now) {
+        if (warmUntil != 0 || periods >= capacity) return false;
+        target = periods;
+        periods = capacity;
+        warmUntil = now + STARTUP_MS;
+        return true;
+    }
+
     /** The periods the track holds now. */
     int periods() {
         return periods;
@@ -70,6 +84,13 @@ final class AudioBuffer {
     /** An underrun at now. Returns true when the track's size has to change. */
     boolean underran(long now) {
         steady = now;
+        // A stall before the first step says nothing about a smaller buffer.
+        // Wait for quiet again instead of retaining the maximum for two minutes.
+        if (warmUntil > 0 && periods == capacity) {
+            warmUntil = now + STARTUP_MS;
+            return false;
+        }
+        warmUntil = -1;
         int next;
         if (now - shrunk <= PROBE_MS) {
             // the probe answered: the size before the shrink held for a whole quiet window, so it is this stream's floor
@@ -85,6 +106,15 @@ final class AudioBuffer {
 
     /** A period back once the track has been quiet for a quiet window. Returns true when its size has to change. */
     boolean settle(long now) {
+        if (warmUntil > 0) {
+            if (now < warmUntil) return false;
+            warmUntil = -1;
+            // Removing several periods at once stalls guest credits for tens of ms.
+            int goal = Math.max(floor, Math.min(target, capacity));
+            if (periods <= goal) return false;
+            if (--periods > goal) warmUntil = now + STEP_MS;
+            return true;
+        }
         if (periods <= floor || now - steady < QUIET_MS) return false;
         was = periods--;
         shrunk = steady = now;

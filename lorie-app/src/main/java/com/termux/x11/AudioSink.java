@@ -136,6 +136,7 @@ final class AudioSink implements AutoCloseable {
             .setBufferSizeInBytes(bytes)
             .build();
         resize(t);
+        if (buffer.warmUp(SystemClock.elapsedRealtime())) resize(t);
         written = 0;
         // The device's own quantum belongs in this line: read against it, a latency says whether the track or the
         // device holds the delay

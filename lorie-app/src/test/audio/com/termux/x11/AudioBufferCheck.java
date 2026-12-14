@@ -11,6 +11,28 @@ public final class AudioBufferCheck {
 
     public static void main(String[] args) {
         startsAtTheFloor();
+        for (int base : new int[]{3, 4}) {
+            AudioBuffer b = new AudioBuffer(PERIOD, RATE, 144, base == 4);
+            b.device(10, base);
+            check("startup respects cap", b.warmUp(1000) && b.periods() == 7);
+            check("holds startup reserve", !b.settle(2999));
+            for (int i = 0; i < 7 - base; i++) {
+                long time = 3000 + i * 1000;
+                check("one period per step", b.settle(time) && b.periods() == 6 - i);
+                check("no immediate second step", !b.settle(time + 999));
+            }
+            check("returns to route floor", b.periods() == base);
+            check("reconnect retains policy", !b.warmUp(8000));
+            check("normal recovery", b.underran(9000) && b.periods() == base + 1 + base / 2);
+        }
+        AudioBuffer startup = new AudioBuffer(PERIOD, RATE, 144);
+        startup.device(5, 3);
+        check("small track", startup.warmUp(1000) && startup.periods() == 5);
+        startup.underran(1500);
+        check("retain reserve after a stall", !startup.settle(3000) && startup.periods() == 5);
+        check("retry after startup silence", startup.settle(3500) && startup.periods() == 4);
+        check("stall after step restores reserve", startup.underran(3600) && startup.periods() == 5);
+        check("failed step ends rapid shrink", !startup.settle(6000));
         AudioBuffer wireless = new AudioBuffer(PERIOD, RATE, 144, true);
         wireless.device(8, 4);
         check("one 20 ms wireless batch fits", wireless.periods() == 4);
