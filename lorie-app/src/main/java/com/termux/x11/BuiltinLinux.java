@@ -74,7 +74,11 @@ final class BuiltinLinux {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     final File base, rootfs, home, cache;
-    private AudioSink linuxAudio;
+    private volatile AudioSink linuxAudio;
+
+    static synchronized boolean ownsPlayback() {
+        return instance != null && instance.linuxAudio != null;
+    }
     private volatile State state;
     private volatile String progress, error;
     private volatile boolean busy;
@@ -121,6 +125,8 @@ final class BuiltinLinux {
                 else if ("reset".equals(cmd)) bl.reset(true);
                 else if ("gpu-on".equals(cmd)) bl.setGpu(true);
                 else if ("gpu-off".equals(cmd)) bl.setGpu(false);
+                else if ("vendor-on".equals(cmd)) bl.requestVendor(true);
+                else if ("vendor-off".equals(cmd)) bl.requestVendor(false);
                 else if ("bench".equals(cmd)) bl.bench();
                 else if ("run".equals(cmd)) bl.runDebugScript(i.getBooleanExtra("stats", false));
                 // Screen Sharing's codec test (HEVC fallback): avc, hevc-config-fail, hevc-no-output; none for normal

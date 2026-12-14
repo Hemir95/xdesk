@@ -80,7 +80,7 @@ struct audiod {
     int connected;                     /* the pipewire connection has been up once */
 
     int listen_fd, mic_listen_fd;
-    struct spa_source *listen_src, *mic_listen_src, *mic_src, *timer_src, *kick_src;
+    struct spa_source *listen_src, *mic_listen_src, *mic_src, *timer_src, *kick_src, *pace_src;
     int app_fd, mic_fd;
     struct spa_source *app_src;
     int app_pollout;                   /* SPA_IO_OUT is only registered while a write came back EAGAIN */
@@ -91,6 +91,7 @@ struct audiod {
     struct ring in;                    /* app -> graph: the microphone */
     _Atomic int64_t budget;            /* frames the app said it can take */
     int trigger_pending;
+    uint32_t last_frames;
     struct timespec trigger_at;        /* when the last trigger went out, to notice one that never arrived */
 
     /* Microphone demand: our source is only processed while something is linked to it and running, so a change in
@@ -237,6 +238,7 @@ static void on_sink_process(void *userdata)
     }
     uint32_t nframes = bytes / FRAME_BYTES;
 
+    a->last_frames = nframes;
     a->trigger_pending = 0;
     /* The app's grants are the limit; never let the budget go negative on a cycle it did not ask for */
     int64_t left = atomic_fetch_sub(&a->budget, nframes) - nframes;
@@ -442,8 +444,21 @@ static void pump(struct audiod *a)
         trace(a, "not driving yet");
         return;
     }
+    /* Remote submix frees several periods at once. Firing all of them back-to-back
+     * overruns the async graph before its clients finish the preceding cycle.
+     * Bound catch-up to twice real time, still driven by AudioTrack credits. */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t elapsed = (now.tv_sec - a->trigger_at.tv_sec) * 1000000000LL
+                    + now.tv_nsec - a->trigger_at.tv_nsec;
+    int64_t wait = (int64_t)a->last_frames * 1000000000LL / (2 * RATE) - elapsed;
+    if (wait > 0) {
+        struct timespec delay = { .tv_nsec = wait };
+        pw_loop_update_timer(pw_main_loop_get_loop(a->loop), a->pace_src, &delay, NULL, false);
+        return;
+    }
     a->trigger_pending = 1;
-    clock_gettime(CLOCK_MONOTONIC, &a->trigger_at);
+    a->trigger_at = now;
     pw_stream_trigger_process(a->sink);
     trace(a, "trigger, budget %" PRId64 " frames, fill %u", atomic_load(&a->budget), ring_fill(&a->out));
 }
@@ -727,6 +742,7 @@ int main(int argc, char *argv[])
     pw_loop_update_timer(l, a.timer_src, &interval, &interval, false);
 
     struct timespec kick = { .tv_sec = 0, .tv_nsec = 10 * SPA_NSEC_PER_MSEC };
+    a.pace_src = pw_loop_add_timer(l, on_kick, &a);
     a.kick_src = pw_loop_add_timer(l, on_kick, &a);
     pw_loop_update_timer(l, a.kick_src, &kick, &kick, false);
 

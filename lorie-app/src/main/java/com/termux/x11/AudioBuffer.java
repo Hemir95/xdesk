@@ -40,10 +40,17 @@ final class AudioBuffer {
     /** period: the guest's period in frames (xdesk-audiod's contract), nativeFrames: the device's frames per mixer
      *  buffer, 0 when the system does not say. */
     AudioBuffer(int period, int rate, int nativeFrames) {
+        this(period, rate, nativeFrames, false);
+    }
+
+    AudioBuffer(int period, int rate, int nativeFrames, boolean wireless) {
         this.period = period;
         this.rate = rate;
         // two held periods plus the one in flight, and room for one native mixer buffer under them
-        floor = Math.max(3, nativeFrames > 0 ? 2 + (nativeFrames + period - 1) / period : 0);
+        // The wireless submix consumes up to 20 ms at once. Three 256-frame periods
+        // run dry on the first read, which would otherwise jump straight to five.
+        int batch = wireless ? (rate / 50 + period - 1) / period : 0;
+        floor = Math.max(Math.max(3, batch), nativeFrames > 0 ? 2 + (nativeFrames + period - 1) / period : 0);
         periods = capacity = floor;
     }
 

@@ -234,7 +234,7 @@ final class AudioSink implements AutoCloseable {
                 if (!"256".equals(w[4])) throw new IOException("unexpected audio quantum");
                 period = 256;
                 if (pcm.length < period * FRAME) pcm = new byte[period * FRAME];
-                if (buffer == null) buffer = new AudioBuffer(period, RATE, route.nativeFrames());
+                if (buffer == null) buffer = new AudioBuffer(period, RATE, route.nativeFrames(), route.isWireless());
 
                 t = newTrack();
                 track = t;

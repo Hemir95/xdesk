@@ -165,6 +165,11 @@ final class AudioPlayer {
     private void loop() {
         byte[] buf = new byte[CHUNK], scratch = new byte[CHUNK];
         while (running) {
+            // PipeWire already feeds its own AudioTrack. The fallback port belongs to older Termux sessions.
+            if (BuiltinLinux.ownsPlayback() && XServers.isBuiltin(XServers.shown())) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+                continue;
+            }
             try (Connection c = connect()) {
                 connection = c;
                 Log.i(TAG, "audio connected");

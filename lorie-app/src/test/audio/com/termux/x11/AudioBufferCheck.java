@@ -11,6 +11,11 @@ public final class AudioBufferCheck {
 
     public static void main(String[] args) {
         startsAtTheFloor();
+        AudioBuffer wireless = new AudioBuffer(PERIOD, RATE, 144, true);
+        wireless.device(8, 4);
+        check("one 20 ms wireless batch fits", wireless.periods() == 4);
+        check("wireless keeps the batch after settling", !wireless.settle(200_000));
+        check("a larger hardware quantum still wins", new AudioBuffer(PERIOD, RATE, 1024, true).periods() == 6);
         growsByHalfAgainUpToTheCap();
         givesAPeriodBackAfterAQuietWindow();
         keepsTheSizeThatHeldWhenAProbeUnderruns();
