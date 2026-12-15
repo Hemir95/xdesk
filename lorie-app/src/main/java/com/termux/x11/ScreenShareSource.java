@@ -33,7 +33,19 @@ import java.util.List;
  * XDesk ends. Putting a Linux or Android app on the screen only takes the picture away (hidden: the decoder goes,
  * the connection and the Mac's virtual screen stay); opening the Mac again shows it at once, from a fresh IDR.
  */
-final class ScreenShareSource implements ContentSource {
+public final class ScreenShareSource implements ContentSource {
+    public static com.termux.x11.mac.Passthrough.Provider directMac(Context context, int display, boolean hevc) {
+        if (display < 0 || display != WirelessDisplay.displayId()) return null;
+        WirelessDisplay output = WirelessDisplay.get(context);
+        if (!output.canForward(hevc)) return null;
+        return new com.termux.x11.mac.Passthrough.Provider() {
+            @Override public boolean accepts(int w, int h) { return output.fitsMacPicture(w, h); }
+            @Override public com.termux.x11.mac.Passthrough open(int target, Runnable ask) {
+                return output.openNativeMac(target, hevc, ask);
+            }
+        };
+    }
+
     static final String PREFIX = "v:";
     private static final String TAG = ScreenShareSession.TAG;
     private static ScreenShareSource instance;

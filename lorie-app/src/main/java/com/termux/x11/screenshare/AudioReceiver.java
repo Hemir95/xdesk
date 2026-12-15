@@ -36,25 +36,38 @@ final class AudioReceiver {
     private static final int REORDER_MS = 60, MAX_GAP = 12, MAX_PENDING = 32;
     private static final String TAG = "XDeskShareAudio";
     private final Context context;
-    private final DatagramSocket socket;
+    private final MacMediaPort socket;
     private final InetAddress host;
     private final MediaClock clock;
+    /** Run once when the Mac's sound turns out not to be the one format this build plays. */
+    private final Runnable unsupported;
     private MediaClock.Reports reports;
     private volatile SrtpStream incoming;
     private volatile boolean closed;
-    private Thread worker;
+    private volatile Thread worker;
+    /** Since the media configuration: packets, their octets, when the first came, what SRTP refused. For DETACH. */
+    private volatile int packets, rejected;
+    private volatile long bytes, firstNs, keyAtNs;
 
-    AudioReceiver(Context context, DatagramSocket socket, InetAddress host, MediaClock clock) {
+    /** The sound as the DETACH line reads it: the same shape as the picture's, so one line tells both streams' story. */
+    String received() {
+        return "rtp=" + packets + " rejected=" + rejected + " bytes=" + bytes
+                + " first=" + (firstNs == 0 ? "-" : (firstNs - keyAtNs) / 1000000 + "ms");
+    }
+
+    AudioReceiver(Context context, MacMediaPort socket, InetAddress host, MediaClock clock, Runnable unsupported) {
         this.clock = clock;
         this.context = context;
         this.socket = socket;
         this.host = host;
+        this.unsupported = unsupported;
     }
 
     synchronized void setKey(byte[] key) throws GeneralSecurityException {
         if (closed) return;
         reports = new MediaClock.Reports(key);
         incoming = new SrtpStream(key);
+        packets=0; rejected=0; bytes=0; firstNs=0; keyAtNs=System.nanoTime();
         if (worker == null) {
             worker = new Thread(this::receive, "screen-sharing-audio");
             worker.start();
@@ -63,8 +76,15 @@ final class AudioReceiver {
 
     synchronized void close() {
         closed = true;
-        incoming = null;
-        if (worker != null) worker.interrupt();
+        suspend();
+    }
+
+    synchronized void suspend() {
+        socket.receiver=null;
+        incoming=null;
+        Thread previous=worker;
+        worker=null;
+        if (previous!=null) previous.interrupt();
     }
 
     // Keep silent desktops interactive. Expire the presentation anchor after one second of silence.
@@ -81,8 +101,17 @@ final class AudioReceiver {
         MediaCodec decoder = null;
         AudioTrack track = null;
         long frames = 0, written = 0, lost = 0, late = 0;
+        long decoded = 0;
         try {
-            socket.setSoTimeout(10);
+            java.util.concurrent.ArrayBlockingQueue<byte[]> incomingAudio=new java.util.concurrent.ArrayBlockingQueue<>(256);
+            synchronized (this) {
+                if (Thread.currentThread()!=worker) return;
+                socket.receiver=(buffer,length,time)->{
+                    if (packets==0) firstNs=time;
+                    packets++; bytes+=length;
+                    incomingAudio.offer(java.util.Arrays.copyOf(buffer,length));
+                };
+            }
             MediaFormat format = MediaFormat.createAudioFormat("audio/mp4a-latm", RATE, CHANNELS);
             format.setByteBuffer("csd-0", ByteBuffer.wrap(CONFIG));
             decoder = MediaCodec.createDecoderByType("audio/mp4a-latm");
@@ -100,9 +129,13 @@ final class AudioReceiver {
                     .setBufferSizeInBytes(Math.max(min, (PRIME_FRAMES + FRAME * 4) * CHANNELS * 2)).build();
             AudioRoute route = AudioRoute.forScreenSharing(context);
             track.setPreferredDevice(route.screenSharingDevice());
-            boolean playing = false;
-            byte[] storage = new byte[65535];
-            DatagramPacket packet = new DatagramPacket(storage, storage.length);
+            boolean playing = false, forwarding = false;
+            long relayed = 0;
+            long quietSince = 0;
+            long started = SystemClock.elapsedRealtime();
+            boolean said = false;
+
+
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             SrtpStream current = null;
             TreeMap<Long, byte[]> pending = new TreeMap<>();
@@ -111,18 +144,18 @@ final class AudioReceiver {
             AudioTimestamp hardware = new AudioTimestamp();
             long nextTiming = 0;
             long nextRoute = 0, nextReport = SystemClock.elapsedRealtime()+10000;
-            while (!closed) {
-                packet.setLength(storage.length);
-                boolean received = true;
-                try { socket.receive(packet); } catch (SocketTimeoutException idle) { received = false; }
+            while (Thread.currentThread()==worker) {
+                byte[] storage=incomingAudio.poll(10,java.util.concurrent.TimeUnit.MILLISECONDS);
+                boolean received=storage!=null;
                 SrtpStream key = incoming;
-                if (received && key != null && host.equals(packet.getAddress()) && packet.getLength() >= 2
+                if (received && key != null && storage.length >= 2
                         && (storage[1] & 255) == 200) {
-                    reports.accept(storage, packet.getLength(), clock.audio);
+                    reports.accept(storage, storage.length, clock.audio);
                 }
-                if (received && key != null && host.equals(packet.getAddress())
-                        && packet.getLength() >= 23 && (storage[1] & 127) == 101) {
-                    SrtpStream.Payload au = key.open(storage, packet.getLength());
+                if (received && key != null
+                        && storage.length >= 23 && (storage[1] & 127) == 101) {
+                    SrtpStream.Payload au = key.open(storage, storage.length);
+                    rejected = key.rejected;
                     if (au != null) {
                         if (key != current) {
                             current = key;
@@ -144,34 +177,61 @@ final class AudioReceiver {
                         }
                     }
                 }
-                while (!pending.isEmpty() && !closed) {
+                while (!pending.isEmpty() && Thread.currentThread()==worker) {
                     long gap = pending.firstKey() - expected;
                     if (gap > 0) {
                         long now = SystemClock.elapsedRealtime();
                         if (gapSince == 0) gapSince = now;
-                        if (now - gapSince < REORDER_MS && pending.size() <= MAX_GAP) break;
+                        if (now - gapSince < (forwarding ? 20 : REORDER_MS) && pending.size() <= MAX_GAP) break;
                         if (gap > MAX_GAP) {
                             lost += gap;
                             expected += gap;
                             continue;
                         }
                     }
-                    int index = decoder.dequeueInputBuffer(1000);
-                    if (index < 0) break;
-                    byte[] data = gap == 0 ? pending.remove(expected) : SILENCE;
-                    ByteBuffer in = decoder.getInputBuffer(index);
-                    int size = data.length <= in.remaining() ? data.length : 0;
-                    if (size > 0) in.put(data);
                     long sample = Integer.toUnsignedLong(originStamp) + (expected - originIndex) * FRAME;
-                    decoder.queueInputBuffer(index, 0, size, sample * 1000000L / RATE, 0);
+                    byte[] data = gap == 0 ? pending.get(expected) : SILENCE;
+                    if (clock.relayAudio(data, ssrc, (int)sample, System.nanoTime())) {
+                        if (!forwarding) {
+                            if (playing) track.pause();
+                            track.flush();
+                            decoder.flush();
+                            written = quietSince = 0;
+                            playing = false;
+                            forwarding = true;
+                        }
+                        relayed++;
+                    } else {
+                        if (forwarding) {
+                            forwarding = false;
+                            started = SystemClock.elapsedRealtime();
+                        }
+                        int index = decoder.dequeueInputBuffer(1000);
+                        if (index < 0) break;
+                        ByteBuffer in = decoder.getInputBuffer(index);
+                        int size = data.length <= in.remaining() ? data.length : 0;
+                        if (size > 0) in.put(data);
+                        decoder.queueInputBuffer(index, 0, size, sample * 1000000L / RATE, 0);
+                    }
+                    if (gap == 0) pending.remove(expected);
                     if (gap > 0) lost++;
                     else gapSince = 0;
                     frames++;
                     expected++;
                 }
-                for (int i; !closed && (i = decoder.dequeueOutputBuffer(info,0)) >= 0;) {
+                for (int i; !forwarding && Thread.currentThread()==worker && (i = decoder.dequeueOutputBuffer(info,0)) >= 0;) {
                     try {
                         ByteBuffer out = decoder.getOutputBuffer(i);
+                        if (info.size > 0) decoded++;
+                        // The Mac sends audio all the time: after 1 s of silence stop the track instead of playing
+                        // zeros (HyperOS flagged 'long time zero data'); decoding goes on, so timing stays right
+                        long quietNow = SystemClock.elapsedRealtime();
+                        if (audible(out)) quietSince = 0;
+                        else if (quietSince == 0) quietSince = quietNow;
+                        if (quietSince != 0 && quietNow - quietSince >= 1000) {
+                            if (playing) { track.pause(); track.flush(); playing = false; written = 0; }
+                            continue;
+                        }
                         long now = System.nanoTime();
                         if (playing && now >= nextTiming && audible(out) && track.getTimestamp(hardware)) {
                             long due = hardware.nanoTime + (written / 4 - hardware.framePosition) * 1000000000L / RATE;
@@ -181,7 +241,7 @@ final class AudioReceiver {
                             }
                             nextTiming = now + 50000000L;
                         }
-                        while (!closed && out.hasRemaining()) {
+                        while (Thread.currentThread()==worker && out.hasRemaining()) {
                             int n = track.write(out, out.remaining(), AudioTrack.WRITE_BLOCKING);
                             if (n <= 0) throw new IOException("AudioTrack write " + n);
                             written += n;
@@ -192,6 +252,13 @@ final class AudioReceiver {
                         }
                     } finally { decoder.releaseOutputBuffer(i,false); }
                 }
+                // The Mac sends one format (AAC-ELD/SBR, 48 kHz, stereo). Any other decodes to nothing, which used to
+                // show only as a silent session: say it once, with the numbers, instead of leaving it to be guessed.
+                if (!forwarding && !said && frames > relayed && decoded == 0 && SystemClock.elapsedRealtime() - started > 5000) {
+                    said = true;
+                    Log.w(TAG, "AUDIO_UNSUPPORTED au=" + frames + " pcm=0: the Mac's sound is not AAC-ELD 48 kHz stereo");
+                    unsupported.run();
+                }
                 long now = SystemClock.elapsedRealtime();
                 if (now >= nextRoute) {
                     AudioDeviceInfo want = route.screenSharingDevice();
@@ -201,14 +268,23 @@ final class AudioReceiver {
                     nextRoute = now + 500;
                 }
                 if (now >= nextReport) {
-                    Log.i(TAG,"au="+frames+" pcmFrames="+written/4+" lost="+lost+" late="+late
+                    Log.i(TAG,"au="+frames+" direct="+forwarding+" direct_au="+relayed+" pcmFrames="+written/4+" lost="+lost+" late="+late
                             +" audioHz="+clock.audio.rateHz()+" videoHz="+clock.video.rateHz()+" videoWaitMs="+clock.lastVideoWaitMs
-                            +" underruns="+track.getUnderrunCount()+" playHead="+Integer.toUnsignedLong(track.getPlaybackHeadPosition()));
+                            +" rtpToSubmitMs="+clock.lastSubmitAgeMs+" underruns="+track.getUnderrunCount()+" playHead="+Integer.toUnsignedLong(track.getPlaybackHeadPosition()));
                     nextReport = now + 10000;
                 }
             }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         } catch (IOException | GeneralSecurityException | RuntimeException failure) {
-            if (!closed) Log.w(TAG,"Audio playback stopped",failure);
+            if (!closed) {
+                Log.w(TAG,"Audio playback stopped",failure);
+                // A decoder that never took one access unit: no AAC-ELD decoder here, or the sound is not what it says
+                if (frames == 0) {
+                    Log.w(TAG, "AUDIO_UNSUPPORTED decoder=" + failure);
+                    unsupported.run();
+                }
+            }
         } finally {
             if (track != null) track.release();
             if (decoder != null) decoder.release();

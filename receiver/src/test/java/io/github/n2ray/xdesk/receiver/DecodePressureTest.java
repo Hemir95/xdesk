@@ -68,4 +68,44 @@ public class DecodePressureTest {
         assertFalse(p.resyncAtKey(7, 12));
     }
 
+    @Test public void tailBurstsShareAThrottle() {
+        DecodePressure.Tail tail = new DecodePressure.Tail();
+        tail.delta(1, 1);
+        assertTrue(tail.refresh(0, 100_000_001));
+        tail.delta(2, 200_000_000);
+        assertFalse(tail.refresh(1, 400_000_000));
+        assertTrue(tail.refresh(1, 650_000_001));
+    }
+
+    @Test public void sparseMacBurstsCannotRearmEveryFirButMotionAndNewActionsCan() {
+        DecodePressure.Tail tail = new DecodePressure.Tail();
+        int asks = 0;
+        for (int i = 0; i < 24; i++) {
+            long now = 1L + i * 550_000_000L;
+            tail.delta(i + 1, now);
+            if (tail.refresh(i, now + 101_000_000L)) asks++;
+        }
+        assertEquals(4, asks);
+        for (int i = 0; i < 8; i++) tail.delta(25 + i, 13_500_000_000L + i * 17_000_000L);
+        assertFalse(tail.refresh(31, 13_750_000_000L));
+        assertTrue(tail.refresh(31, 13_800_000_000L));
+        assertTrue(tail.refresh(31, 14_360_000_000L));
+        assertFalse(tail.refresh(31, 19_000_000_000L));
+        tail.delta(33, 20_000_000_000L);
+        assertTrue(tail.refresh(32, 20_101_000_000L));
+        assertFalse(tail.refresh(33, 21_101_000_000L));
+    }
+
+    @Test public void staticTailIsBoundedAndStopsWhenShown() {
+        DecodePressure.Tail tail = new DecodePressure.Tail();
+        assertFalse(tail.refresh(0, 1));
+        tail.delta(4, 1);
+        assertFalse(tail.refresh(3, 100_000_000));
+        assertTrue(tail.refresh(3, 100_000_001));
+        assertFalse(tail.refresh(3, 650_000_000));
+        assertTrue(tail.refresh(3, 650_000_001));
+        assertFalse(tail.refresh(3, 2_000_000_000L));
+        tail.delta(8, 2_100_000_000L);
+        assertFalse(tail.refresh(8, 2_300_000_000L));
+    }
 }

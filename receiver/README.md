@@ -1,7 +1,7 @@
 # XDesk Receiver
 
 Turns a device without video output (an old phone, a projector, a TV box) into a wireless display for XDesk. XDesk on
-the phone streams one of its displays to it over the local network as H.264 video with PCM sound; the receiver shows
+the phone streams one of its displays to it over the local network using H.264 or HEVC with Opus or PCM audio. The receiver shows
 the picture and plays the sound. On a tablet or phone it can also control the phone: touch the picture, or use a
 mouse and keyboard connected to it. The protocol is in [PROTOCOL.md](PROTOCOL.md).
 
@@ -20,7 +20,8 @@ shows up in both phone and TV (leanback) launchers.
    and the next one gets a new code. Paired phones connect without a code from then on.
 
 Options (long-press the idle screen, or press Menu / hold OK on a remote): rename the receiver, forget paired phones,
-turn controlling the phone from this device on or off.
+enable input or switch Moonlight streaming on or off for the next connection. On compatible devices
+Moonlight is enabled by default. It uses XDesk pairing and cannot connect to a standalone GameStream host.
 Back exits; leaving the app stops the receiver and tells the phone.
 
 ## Controlling the phone
@@ -50,8 +51,13 @@ On by default where there is a touch screen; turn it on in the options for a TV 
   as each frame is ready, aspect ratio kept.
 - The receiver asks for its screen size, scaled down to fit its decoder and at most 1920 on the long side, and tells
   the phone when the screen changes (rotation, HDMI mode).
-- 16-bit PCM sound, kept within 150 ms of the picture.
+- UDP video with forward error correction and TCP fallback. Earlier protocol 2 peers can still use the
+  original TCP video format and 16-bit PCM.
+- Opus stereo at 48 kHz on supported wireless connections. Compatible Macs can forward AAC-ELD audio with
+  their fullscreen picture. Linux audio can use the dedicated Opus path.
 - One phone at a time; another phone gets "busy".
 
 The pairing token travels unencrypted: it keeps other phones on the network from casting by accident, it does not
 protect against someone who can read the network.
+
+Run `CHECK_CADENCE=1 sh moonlight/check.sh` to sample the sender queue at 60, 90 and 120 Hz with a synthetic source and a no-op transport. This does not measure network throughput or displayed frames.

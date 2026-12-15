@@ -19,7 +19,9 @@ final class DirectSession implements Closeable {
     final InetAddress host;
     final SecureRandom rng=new SecureRandom();
     final Socket control=new Socket();
-    final DatagramSocket video, audio;
+    private final Socket wake=new Socket();
+    private final CountDownLatch stopped=new CountDownLatch(1);
+    final MacMediaPort video, audio;
     private final AudioReceiver soundReceiver;
     final MediaClock clock = new MediaClock();
     DataInputStream in;
@@ -28,7 +30,7 @@ final class DirectSession implements Closeable {
     private ControlReader incoming;
     java.util.function.Consumer<CursorUpdates.Shape> cursorChanged;
     /** The frame buffer (= the video) in pixels, and the desktop in points: equal at 1x, half for HiDPI. */
-    final int width,height,pointsW,pointsH;
+    int width,height,pointsW,pointsH;
     /** The codec this connection asks for (ScreenShareSession); configuringMedia: past the login, the media is next. */
     boolean hevc;
     private final int maxDisplayWidth, maxDisplayHeight;
@@ -47,6 +49,10 @@ final class DirectSession implements Closeable {
         records.sendPairs(pointerEvent(buttons | wheel,x,y), pointerEvent(buttons,x,y), points);
     }
     void key(boolean down,int sym)throws Exception {
+        // Apple's server interprets X Alt as Command and X Meta as Option.
+        // Convert at the wire boundary, after desktop shortcut translation.
+        if (sym == 0xffe9) sym = 0xffe7;
+        else if (sym == 0xffea || sym == 0xfe03) sym = 0xffe8;
         byte[] event=ByteBuffer.allocate(16).put((byte)255).put((byte)(down?1:0)).putInt(sym).array();
         encrypted(cat(b(16,0),pointerCipher.doFinal(event)));
     }
@@ -80,12 +86,27 @@ final class DirectSession implements Closeable {
         }
         maxDisplayWidth=maxW;maxDisplayHeight=maxH;
         Log.i("XDeskScreenShare","Virtual display limit "+maxW+"x"+maxH+" initial "+w+"x"+sizeY);
-        audio=new DatagramSocket(5900);
-        try {video=new DatagramSocket(5901);}catch(Exception e){audio.close();throw e;}
-        video.setReceiveBufferSize(4<<20); video.setSoTimeout(300);
-        soundReceiver = new AudioReceiver(context, audio, host, clock);
+        audio=MacMediaPort.open(5900,host);
+        try {video=MacMediaPort.open(5901,host);}catch(Exception e){audio.close();throw e;}
+        soundReceiver = new AudioReceiver(context, audio, host, clock, () -> {
+            Runnable report = audioUnsupported;
+            if (report != null) report.run();
+        });
     }
-    public void close(){probes.shutdownNow();audio.close();soundReceiver.close();video.close();try{control.close();}catch(IOException ignored){}}
+    public void close() {
+        stopped.countDown();
+        probes.shutdownNow();
+        try { wake.close(); } catch (IOException ignored) { }
+        try { control.close(); } catch (IOException ignored) { }
+        audio.close();
+        soundReceiver.close();
+        video.close();
+    }
+
+    private void startupDelay(int millis) throws IOException, InterruptedException {
+        if (stopped.await(millis,TimeUnit.MILLISECONDS)) throw new IOException("screen sharing cancelled");
+    }
+
     byte[] asset(String n)throws IOException{try(InputStream s=assets.open("screenshare/"+n)){ByteArrayOutputStream b=new ByteArrayOutputStream();byte[] buf=new byte[1024];int len;while((len=s.read(buf))!=-1)b.write(buf,0,len);return b.toByteArray();}}
     static byte[] cat(byte[]... parts){ByteArrayOutputStream o=new ByteArrayOutputStream();for(byte[] p:parts)o.write(p,0,p.length);return o.toByteArray();}
     static byte[] b(int... v){byte[] a=new byte[v.length];for(int i=0;i<v.length;i++)a[i]=(byte)v[i];return a;}
@@ -124,12 +145,12 @@ final class DirectSession implements Closeable {
     byte[] start(String username, char[] password, java.util.function.IntConsumer stage) throws Exception {
         stage.accept(ScreenShareSession.STAGE_CONNECT);
         InetSocketAddress server = new InetSocketAddress(host, 5900);
-        try (Socket wake = new Socket()) {
-            wake.connect(server, 5000);
-            wake.setSoTimeout(5000);
-            banner(wake);
+        try (Socket waking = wake) {
+            waking.connect(server, 5000);
+            waking.setSoTimeout(5000);
+            banner(waking);
         }
-        Thread.sleep(1400);
+        startupDelay(1400);
         control.connect(server, 5000);
         control.setTcpNoDelay(true);
         control.setSoTimeout(15000);
@@ -140,12 +161,17 @@ final class DirectSession implements Closeable {
         byte[] wrap = new AppleLogin(this).authenticate(username, password);
         Log.i("XDeskScreenShare", "SRP verified, direct TCP "+control.getLocalAddress()+" -> "+server);
         stage.accept(ScreenShareSession.STAGE_MEDIA);
-        configuringMedia = true;
-        beginDesktop();
-        enableRecords(wrap);
-        Arrays.fill(wrap, (byte)0);
-        startMediaPorts();
+        try {
+            beginDesktop();
+            enableRecords(wrap);
+        } finally {
+            Arrays.fill(wrap, (byte)0);
+        }
+        startMediaProbes();
+        // Allow avconferenced to open its UDP endpoints before advertising the streams.
+        startupDelay(5000);
         byte[] receiveKey = random(46);
+        configuringMedia = true;
         sendMediaConfiguration(receiveKey);
         ByteBuffer update = ByteBuffer.allocate(10);
         update.put((byte)3).position(6);
@@ -159,6 +185,46 @@ final class DirectSession implements Closeable {
     }
 
     // These controls run on ScreenShareSession's serial input executor.
+    void resizeDisplay(ScreenShareSizing size)throws Exception {
+        width=size.videoW;height=size.videoH;pointsW=size.desktopW;pointsH=size.desktopH;
+        records.send(displayConfig());
+    }
+
+    void resumeMedia(AvcReceiver receiver)throws Exception {
+        byte[] key=random(46);
+        try {
+            synchronized(receiver) {
+                sendMediaConfiguration(key);
+                receiver.restart(key,feedback,hevc);
+            }
+            requestFullUpdate();
+        } finally {Arrays.fill(key,(byte)0);}
+    }
+
+    private boolean mediaPaused;
+    private java.util.concurrent.ScheduledFuture<?> mediaProbe;
+
+    // Run on the serial control executor. Reusing the current display mode stops the
+    // Mac media streams. A fresh media offer resumes them on the authenticated socket.
+    void setMediaPaused(boolean paused,AvcReceiver receiver) throws Exception {
+        if (mediaPaused==paused || receiver==null) return;
+        mediaPaused=paused;
+        if (paused) {
+            mediaProbe.cancel(false);
+            receiver.hide();
+            soundReceiver.suspend();
+            records.send(displayConfig());
+        } else {
+            startMediaProbes();
+            resumeMedia(receiver);
+        }
+    }
+
+    /** The sound's numbers for the DETACH line (ScreenShareSession): packets, refusals, octets, first packet's time. */
+    String audioReceived() {
+        return soundReceiver.received();
+    }
+
     void hidePicture(AvcReceiver receiver) {
         // The same-size display reconfiguration stops audio as well as video on M4.
         if (receiver != null) receiver.hide();
@@ -171,7 +237,7 @@ final class DirectSession implements Closeable {
         requestFullUpdate();
     }
 
-    /** XDesk: a non-incremental framebuffer update request, as start() sends (a fallback when no IDR comes). */
+    /** xdesk: a non-incremental framebuffer update request, as start() sends (a fallback when no IDR comes). */
     void requestFullUpdate() throws Exception {
         ByteBuffer update = ByteBuffer.allocate(10);
         update.put((byte)3);
@@ -189,8 +255,15 @@ final class DirectSession implements Closeable {
         out.write(asset("encodings"));
     }
 
+    static final class InitialUpdateException extends IOException {
+        InitialUpdateException(int type) { super("expected initial framebuffer update, got type " + type); }
+    }
+
     private void enableRecords(byte[] wrap) throws Exception {
-        if (in.readUnsignedShort() != 0) throw new IOException("expected initial framebuffer update");
+        int type = in.readUnsignedByte();
+        for (int bells = 0; type == 2 && bells < 8; bells++) type = in.readUnsignedByte();
+        if (type != 0) throw new InitialUpdateException(type);
+        in.readUnsignedByte(); // RFB padding is unspecified.
         int rectangles = in.readUnsignedShort();
         for (int i = 0; i < rectangles; i++) {
             ByteBuffer r = ByteBuffer.wrap(read(in, 8));
@@ -221,10 +294,10 @@ final class DirectSession implements Closeable {
         throw new IOException("server did not advertise a record key");
     }
 
-    private void startMediaPorts() throws InterruptedException {
+    private void startMediaProbes() {
         DatagramPacket a = new DatagramPacket(new byte[1], 1, host, 5900);
         DatagramPacket v = new DatagramPacket(new byte[1], 1, host, 5901);
-        probes.scheduleWithFixedDelay(() -> {
+        mediaProbe=probes.scheduleWithFixedDelay(() -> {
             try {
                 audio.send(a);
                 video.send(v);
@@ -232,14 +305,15 @@ final class DirectSession implements Closeable {
                 if (!control.isClosed()) close();
             }
         }, 0, 100, TimeUnit.MILLISECONDS);
-        // Allow avconferenced to open its UDP endpoints before advertising the streams.
-        Thread.sleep(5000);
     }
 
     // Single-display form of Rootshell TransportSession's MIT media configuration.
     private void sendMediaConfiguration(byte[] receiveKey) throws Exception {
         MediaOffer profile = new MediaOffer(asset("media-profile.json"));
         profile.hevc = hevc;
+        // What the Mac is being offered, once per configuration: the acceptance check reads it, and a Mac that
+        // encodes something else than this is then visible without a decoder log.
+        Log.i("XDeskScreenShare", "OFFER " + profile.summary(width, height));
         byte[] sound = profile.create(false, Integer.toUnsignedLong(rng.nextInt()), width, height);
         int viewerSsrc = rng.nextInt();
         byte[] sendKey = random(46);
@@ -265,10 +339,21 @@ final class DirectSession implements Closeable {
         }
     }
 
+    /** Told once when the Mac's sound cannot be played (AudioReceiver): the user is to hear of it. */
+    volatile Runnable audioUnsupported;
+
     private void monitorControl() {
         CursorUpdates updates = new CursorUpdates();
         try {
-            while (!control.isClosed()) updates.read(incoming, cursorChanged);
+            while (!control.isClosed()) {
+                ByteBuffer b = incoming.next();
+                if (!b.hasRemaining()) continue;
+                switch (b.get(0)) {
+                    case 0:
+                        updates.read(b, incoming, cursorChanged);
+                        break;
+                }
+            }
         } catch (IOException closed) {
             if (!control.isClosed()) Log.i("XDeskScreenShare", "Control reader ended", closed);
         } finally {

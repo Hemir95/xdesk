@@ -1,8 +1,8 @@
 package com.termux.x11;
 
-/** JVM screen-sharing checks run without an external Android display. */
+/** For the checks only: the app's TargetDisplay asks a real DisplayManager. */
 public final class TargetDisplay {
-    public static android.view.Display real(android.hardware.display.DisplayManager dm) {
-        return null;
-    }
+    private TargetDisplay() { }
+
+    public static android.view.Display real(android.hardware.display.DisplayManager dm) { return null; }
 }

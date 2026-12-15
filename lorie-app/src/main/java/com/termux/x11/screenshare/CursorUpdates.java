@@ -24,8 +24,7 @@ final class CursorUpdates {
         @Override protected int sizeOf(Integer id, Shape s) { return 64 + s.bitmap.getByteCount(); }
     };
 
-    void read(ControlReader records, Consumer<Shape> display) throws IOException {
-        ByteBuffer b = records.next();
+    void read(ByteBuffer b, ControlReader records, Consumer<Shape> display) throws IOException {
         if (b.remaining() < 4 || b.get() != 0) return;
         b.get();
         int count = b.getShort() & 65535;

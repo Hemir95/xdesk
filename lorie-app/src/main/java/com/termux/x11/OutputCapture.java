@@ -20,7 +20,8 @@ import java.io.IOException;
 final class OutputCapture {
     private static final String TAG = "XDeskInjector";
     static final int RATE = 48000;
-    private static final int FRAME = 4, CHUNK = RATE * FRAME / 50;
+    private static final int FRAME = 4;
+    static final int CHUNK = RATE * FRAME / 100;
 
     private AudioRecord record;
     private Thread thread;
@@ -69,7 +70,11 @@ final class OutputCapture {
     }
 
     private void pump(AudioRecord r, ParcelFileDescriptor pfd) {
-        byte[] buf = new byte[CHUNK];
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO); }
+        catch (RuntimeException ignored) { }
+        // Deliver 5 ms at a time so Opus does not get two packets in a 10 ms burst.
+        // Leave the recorder capacity and the PCM writer's maximum block unchanged.
+        byte[] buf = new byte[CHUNK / 2];
         try (FileOutputStream out = new FileOutputStream(pfd.getFileDescriptor())) {
             while (!Thread.currentThread().isInterrupted()) {
                 int n = r.read(buf, 0, buf.length);

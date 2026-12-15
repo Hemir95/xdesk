@@ -2,6 +2,7 @@ apply plugin: 'com.android.application'
 apply from: '../lorie/version.gradle'
 
 android {
+    buildFeatures { buildConfig = true }
     namespace 'io.github.n2ray.xdesk.receiver'
     compileSdkVersion 34
     defaultConfig {
@@ -39,4 +40,5 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     // The gesture engine, shared with the phone
     implementation project(':input-core')
+    implementation project(':moonlight')
 }

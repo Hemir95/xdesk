@@ -33,11 +33,24 @@ final class Screen {
     static Screen of(Display d) {
         DisplayMetrics m = new DisplayMetrics();
         d.getRealMetrics(m);
-        int[] size = fit(m.widthPixels, m.heightPixels, caps(AVC));
+        MediaCodecInfo.VideoCapabilities decoder = caps(AVC);
+        int[] size = fit(m.widthPixels, m.heightPixels, decoder);
         MediaCodecInfo.VideoCapabilities h265 = caps(HEVC);
         // Offer H.265 only when its decoder takes the same size, the phone does not ask again per codec
         boolean hevc = h265 != null && h265.isSizeSupported(size[0], size[1]);
         int fps = Math.max(1, Math.round(d.getRefreshRate()));
+        if (fps > 60) {
+            fps = Math.min(fps, 120);
+            try {
+                if (decoder == null || !decoder.areSizeAndRateSupported(size[0], size[1], fps)) fps = 60;
+            } catch (RuntimeException unsupported) {
+                fps = 60;
+            }
+        }
+        if (hevc && fps > 60) {
+            try { hevc = h265.areSizeAndRateSupported(size[0], size[1], fps); }
+            catch (RuntimeException unsupported) { hevc = false; }
+        }
         // The density for the picture asked for, which may be smaller than the screen: the phone sizes things by it
         int density = Math.max(1, Math.round((float) m.densityDpi * size[0] / Math.max(1, m.widthPixels)));
         return new Screen(size[0], size[1], density, fps, hevc);
@@ -71,6 +84,28 @@ final class Screen {
     private static final Object lock = new Object();
     private static boolean scanned;
     private static MediaCodecInfo.VideoCapabilities avc, hevcCaps;
+
+    static String lowLatencyDecoder(String mime, int width, int height) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return null;
+        try {
+            android.media.MediaFormat f = android.media.MediaFormat.createVideoFormat(mime, width, height);
+            String hardware60 = null;
+            boolean lowLatency = android.os.Build.VERSION.SDK_INT >= 30;
+            if (lowLatency) f.setFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency, true);
+            f.setInteger(android.media.MediaFormat.KEY_FRAME_RATE, 60);
+            for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (info.isEncoder() || !info.isHardwareAccelerated()) continue;
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
+                    if (lowLatency && caps.isFormatSupported(f)) return info.getName();
+                    if (hardware60 == null && caps.getVideoCapabilities().areSizeAndRateSupported(width, height, 60))
+                        hardware60 = info.getName();
+                } catch (IllegalArgumentException ignored) { }
+            }
+            return hardware60;
+        } catch (RuntimeException ignored) { }
+        return null;
+    }
 
     /** The decoder createDecoderByType would pick: the first one in the list for the type */
     static MediaCodecInfo.VideoCapabilities caps(String mime) {

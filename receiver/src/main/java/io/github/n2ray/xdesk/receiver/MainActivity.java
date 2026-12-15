@@ -735,6 +735,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
 
     @Override
     public void cursorShape(android.graphics.Bitmap shape, float width, float height, float hotX, float hotY) {
+        moves.barrier();
         ui.post(() -> {
             cursor.setImageBitmap(shape);
             cursorW = width;
@@ -745,14 +746,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
         });
     }
 
+    private final CursorMoves moves = new CursorMoves((x, y, shown) -> {
+        cursorX = x;
+        cursorY = y;
+        cursor.setVisibility(shown && cursor.getDrawable() != null ? View.VISIBLE : View.GONE);
+        placeCursor();
+    });
+
     @Override
     public void cursorPosition(float x, float y, boolean shown) {
-        ui.post(() -> {
-            cursorX = x;
-            cursorY = y;
-            cursor.setVisibility(shown && cursor.getDrawable() != null ? View.VISIBLE : View.GONE);
-            placeCursor();
-        });
+        cursorPosition(x, y, shown, null);
+    }
+
+    @Override public void cursorPosition(float x, float y, boolean shown, Runnable applied) {
+        Runnable move = moves.update(x, y, shown, applied);
+        if (move != null) ui.post(move);
     }
 
     @Override
@@ -777,6 +785,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
 
     @Override
     public void idle() {
+        moves.barrier();
         ui.post(() -> {
             state = State.IDLE;
             videoWidth = videoHeight = 0;
@@ -1002,6 +1011,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
                     dialog.dismiss();
                 });
         panel.addView(controlRow, new LinearLayout.LayoutParams(-1, -2));
+
+        if (io.github.rasulnurmamedow.moonlighthost.Moonlight.AVAILABLE) {
+            View media = optionRow(Chrome.COMPUTER, getString(R.string.moonlight), Chrome.TEXT,
+                    new Chrome.Toggle(this, store.moonlight()), v -> {
+                        store.setMoonlight(!store.moonlight());
+                        Toast.makeText(this, store.moonlight() ? R.string.moonlight_on : R.string.moonlight_off,
+                                Toast.LENGTH_LONG).show();
+                        dialog.dismiss();
+                    });
+            panel.addView(media, new LinearLayout.LayoutParams(-1, -2));
+        }
 
         View forgetRow = optionRow(Chrome.FORGET, getString(R.string.menu_forget), Chrome.DANGER, null, v -> {
             store.forgetPhones();

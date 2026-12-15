@@ -2,6 +2,7 @@
 package com.termux.x11.screenshare;
 
 import android.app.Activity;
+import com.termux.x11.mac.Passthrough;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.os.Bundle;
@@ -38,6 +39,91 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
     private int pointerX = -1, pointerY = -1;
     private ScreenShareSession session;
     private boolean sampling;
+    private boolean resumed, pictureSurfaceReady;
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        ui.post(checkRoute);
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        ui.removeCallbacks(checkRoute);
+        if (session != null) session.route(this, -1, null);
+        forwarding = null;
+        super.onPause();
+    }
+
+    private Passthrough forwarding;
+    private CursorUpdates.Shape sentShape;
+    private int sentWidth;
+    private final java.util.concurrent.ExecutorService cursorWriter = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean cursorPending;
+    private int sentX = -2, sentY = -2;
+    private final Runnable checkRoute = new Runnable() {
+        public void run() {
+            if (!resumed || isFinishing() || isDestroyed() || session == null || showing != ScreenShareActivity.this) return;
+            int id = getDisplay() == null ? -1 : getDisplay().getDisplayId();
+            boolean eligible = pictureSurfaceReady && !isInMultiWindowMode() && !isInPictureInPictureMode()
+                    && connecting == null && !session.asleep;
+            boolean hevc = "hevc".equals(session.codecName());
+            Passthrough.Provider provider = eligible ? com.termux.x11.ScreenShareSource.directMac(ScreenShareActivity.this, id, hevc) : null;
+            if (eligible && hevc && provider == null && com.termux.x11.ScreenShareSource.directMac(ScreenShareActivity.this, id, false) != null)
+                session.preferCastAvc(ScreenShareActivity.this);
+            Passthrough next = session.route(ScreenShareActivity.this, id, provider);
+            if (next != forwarding) {
+                forwarding = next;
+                sentWidth = 0;
+            }
+            sendCursor();
+            ui.postDelayed(this, 150);
+        }
+    };
+
+    // Coalesce pointer movement while a TCP write is pending. Never write the network on the UI thread.
+    private void sendCursor() {
+        Passthrough p = forwarding;
+        if (p == null || cursorPending || !resumed || view.getWidth() < 2 || cursorWriter.isShutdown()) return;
+        int width = view.getWidth();
+        CursorUpdates.Shape shape = arrow.shape;
+        boolean changed = sentWidth != width || shape != sentShape;
+        if (!changed && sentX == pointerX && sentY == pointerY) return;
+        sentWidth = width;
+        sentShape = shape;
+        sentX = pointerX;
+        sentY = pointerY;
+        float x = Math.max(0, Math.min(1, (float)sentX/session.pictureW()));
+        float y = Math.max(0, Math.min(1, (float)sentY/session.pictureH()));
+        boolean inside = sentX >= 0 && sentY >= 0;
+        android.graphics.Bitmap image = null;
+        if (changed) {
+            if (shape != null) image = shape.bitmap;
+            else {
+                image = android.graphics.Bitmap.createBitmap(arrow.w(), arrow.h(), android.graphics.Bitmap.Config.ARGB_8888);
+                arrow.drawDefault(new android.graphics.Canvas(image));
+            }
+        }
+        final android.graphics.Bitmap bitmap = image;
+        float hotX = (shape == null ? arrow.tip : shape.hotX) / (float)width;
+        float hotY = (shape == null ? arrow.tip : shape.hotY) / (float)width;
+        long queuedNs = System.nanoTime();
+        cursorPending = true;
+        cursorWriter.execute(() -> {
+            try {
+                if (bitmap != null && p.alive()) {
+                    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                    if (bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                        p.cursorShape(out.toByteArray(), 0, out.size(), (float)bitmap.getWidth()/width,
+                                (float)bitmap.getHeight()/width, hotX, hotY);
+                }
+                if (p.alive()) p.cursorPosition(x, y, inside, queuedNs);
+            } finally {
+                ui.post(() -> { cursorPending = false; sendCursor(); });
+            }
+        });
+    }
+
 
     public static SurfaceView pictureFor(String hostId) {
         return isShowing(hostId) ? showing.view : null;
@@ -86,6 +172,7 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
     }
 
     private void placeArrow() {
+        sendCursor();
         if (arrow == null || session == null || pointerX < 0 || view.getWidth() < 2) {
             logArrow("not drawn: arrow " + (arrow != null) + " view " + view.getWidth() + " at " + pointerX);
             return;
@@ -161,6 +248,10 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
                 c.drawBitmap(shape.bitmap, null, bounds, null);
                 return;
             }
+            drawDefault(c);
+        }
+
+        void drawDefault(android.graphics.Canvas c) {
             paint.setStyle(android.graphics.Paint.Style.STROKE);
             paint.setColor(Color.WHITE);
             c.drawPath(path, paint);
@@ -259,6 +350,7 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
     }
 
     @Override public void surfaceCreated(SurfaceHolder h) {
+        pictureSurfaceReady = true;
         if (session != null && session.alive()) session.attach(h.getSurface(), this);
         else finish();
     }
@@ -266,14 +358,17 @@ public final class ScreenShareActivity extends Activity implements SurfaceHolder
     @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
 
     @Override public void surfaceDestroyed(SurfaceHolder h) {
+        pictureSurfaceReady = false;
+        forwarding = null;
         sampling = false;
-        if (session != null) session.detach();
+        if (session != null) session.detach(this);
     }
 
     @Override protected void onDestroy() {
+        cursorWriter.shutdown();
         ui.removeCallbacks(showStage);
         sampling = false;
-        if (session != null) session.detach();
+        if (session != null) session.detach(this);
         if (showing == this) showing = null;
         super.onDestroy();
     }

@@ -65,8 +65,14 @@ jobs:
         cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
         "$cc" -std=c11 -O2 -fPIE -pie -Wl,-z,max-page-size=16384 -I"$src/common" "$src/daemon/termux-va.c" \
           -o lorie-app/src/main/jniLibs/arm64-v8a/libtermux_va.so -lmediandk -llog -landroid
+    - name: Check streaming transport and native codecs
+      run: |
+        sh moonlight/check.sh
+        sh lorie-app/src/test/screenshare/run.sh
+        sh lorie-app/src/test/audio/run.sh
+        sh lorie-app/src/test/wireless/run.sh
     - name: Build
-      run: ./gradlew assembleDebug
+      run: ./gradlew :input-core:test :receiver:testDebugUnitTest assembleDebug
     - name: Store app-universal-debug
       uses: actions/upload-artifact@v7
       with:
