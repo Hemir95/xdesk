@@ -17,6 +17,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/bundled/release/xdesk-desktop "$app/Contents/MacOS/"
 sed "s/@VERSION@/$version/g" packaging/Info.plist > "$app/Contents/Info.plist"
 cp packaging/XDesk.icns "$app/Contents/Resources/"
+cp -R ../moonlight/src/main/assets/licenses "$app/Contents/Resources/"
 # The permission questions in the Mac's language: English in Info.plist, Chinese here
 mkdir -p "$app/Contents/Resources/zh-Hans.lproj" "$app/Contents/Resources/en.lproj"
 cp packaging/zh-Hans.lproj/InfoPlist.strings "$app/Contents/Resources/zh-Hans.lproj/"

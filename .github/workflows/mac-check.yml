@@ -21,6 +21,8 @@ jobs:
       with:
         submodules: false
         fetch-depth: 1
+    - name: Fetch receiver codecs
+      run: git submodule update --init --recursive moonlight/src/main/cpp/opus moonlight/src/main/cpp/nanors
     - name: Tools
       run: |
         command -v cargo > /dev/null || brew install rust

@@ -112,3 +112,34 @@ pub fn line(route: &str, picture: (u32, u32), low_latency: bool) -> String {
         if low_latency { crate::lang::tr("低延迟", "low latency") } else { crate::lang::tr("垂直同步", "vsync") }
     )
 }
+
+/// Only count new pictures actually submitted to SDL, excluding UI redraws.
+#[derive(Default)]
+pub struct Cadence {
+    previous: Option<Instant>,
+    start: Option<Instant>,
+    frames: u32,
+    gaps: u32,
+    peak: Duration,
+}
+impl Cadence {
+    pub fn present(&mut self) {
+        let now = Instant::now();
+        let Some(previous) = self.previous.replace(now) else {
+            self.start = Some(now);
+            return;
+        };
+        let interval = now - previous;
+        self.frames += 1;
+        self.gaps += u32::from(interval > Duration::from_millis(40));
+        self.peak = self.peak.max(interval);
+        let span = now - self.start.unwrap_or(now);
+        if span >= Duration::from_secs(2) {
+            if std::env::var_os("XDESK_MEDIA_STATS").is_some() {
+                eprintln!("present fps={:.2} frames={} gaps40={} peak_ms={:.1}",
+                    self.frames as f64 / span.as_secs_f64(), self.frames, self.gaps, self.peak.as_secs_f64()*1000.);
+            }
+            *self = Self { previous: Some(now), start: Some(now), ..Self::default() };
+        }
+    }
+}

@@ -10,10 +10,12 @@ use std::process::Command;
 use crate::lang::tr;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod media;
+use crate::playout::Playout;
 const RECEIVER_PORT: u16 = 47140;
 const SERVICE: &str = "_xdesk-display._tcp.local.";
 const PACKAGE: &str = "io.github.n2ray.xdesk.x11";
@@ -89,6 +91,7 @@ const ALL_WINDOW: Duration = Duration::from_secs(600);
 const ALL_LOCKOUT: Duration = Duration::from_secs(600);
 
 pub enum Out {
+    Media(u8, Vec<u8>),
     Key(u16, bool),
     Text(String),
     Abs(u16, u16),
@@ -109,7 +112,24 @@ pub enum Out {
 
 pub enum Video {
     Reset,
-    Data(Vec<u8>, Instant),
+    Data(Vec<u8>, Instant, u64, Reservation),
+}
+
+// Allow bursts of small compressed frames without multiplying the memory
+// limit by the maximum size of a single TCP message.
+pub struct Reservation(Arc<std::sync::atomic::AtomicUsize>, usize);
+impl Reservation {
+    fn new(used: &Arc<std::sync::atomic::AtomicUsize>, n: usize) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            old.checked_add(n).filter(|total| *total <= 32 << 20)
+        }).ok()?;
+        Some(Self(used.clone(), n))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
 }
 
 /// What the window says while there is no picture: a line, and something large such as a pairing code.
@@ -411,6 +431,7 @@ fn framed(kind: u8, payload: &[u8]) -> Vec<u8> {
 
 fn encoded(o: &Out) -> Vec<u8> {
     match o {
+        Out::Media(kind, payload) => framed(*kind, payload),
         Out::Key(scan, down) => {
             let s = scan.to_be_bytes();
             framed(IN_KEY, &[s[0], s[1], *down as u8])
@@ -447,14 +468,15 @@ fn encoded(o: &Out) -> Vec<u8> {
 
 #[derive(Clone)]
 struct Sinks {
+    budget: Arc<std::sync::atomic::AtomicUsize>,
+    picture: Arc<AtomicBool>,
     video: SyncSender<Video>,
-    audio: Sender<Vec<i16>>,
+    audio: Playout,
     keyframe: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct Stream {
-    dropping: bool,
     incoming: Option<IncomingFile>,
 }
 
@@ -538,32 +560,19 @@ impl Stream {
     }
 
     /// One message of the stream. False when the phone ended it.
-    fn message(&mut self, kind: u8, p: &[u8], sinks: &Sinks) -> bool {
+    fn message(&mut self, kind: u8, p: &[u8], sinks: &Sinks, media: &mut media::Media) -> bool {
         match kind {
             VIDEO_FORMAT => {
+                if !media.format(p) { return false; }
                 let _ = sinks.video.send(Video::Reset);
-                self.dropping = false;
             }
-            VIDEO_FRAME if p.len() > 9 => {
-                let flags = p[8];
-                if self.dropping && flags & 3 == 0 {
-                    return true;
-                }
-                if flags & 1 == 0 {
-                    crate::stats::received(u64::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]));
-                }
-                match sinks.video.try_send(Video::Data(p[9..].to_vec(), Instant::now())) {
-                    Ok(()) => self.dropping = false,
-                    Err(TrySendError::Full(_)) => {
-                        self.dropping = true;
-                        sinks.keyframe.store(true, Ordering::Relaxed);
-                    }
-                    Err(TrySendError::Disconnected(_)) => return false,
-                }
-            }
-            AUDIO_DATA if p.len() > 8 => {
+            VIDEO_FRAME if p.len() > 9 => media.tcp(p, sinks),
+            40 | 42 | 43 | 45 | 52 => media.signal(kind, p, sinks),
+            3 => sinks.audio.reset(),
+            53 if (9..=1283).contains(&p.len()) => media.audio(p, sinks),
+            AUDIO_DATA if p.len() > 8 && p.len() <= 65544 && p.len() % 4 == 0 => {
                 let pcm = p[8..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-                let _ = sinks.audio.send(pcm);
+                sinks.audio.push(u64::from_be_bytes(p[..8].try_into().unwrap()), pcm);
             }
             BYE => return false,
             CLIPBOARD => crate::clip::set(&String::from_utf8_lossy(p)),
@@ -643,7 +652,9 @@ fn welcome_ok(s: &mut TcpStream, id: &str, name: &str, token: &str) -> std::io::
     for v in [w, h, density, REFRESH.load(Ordering::Relaxed)] {
         b.extend_from_slice(&(v as u16).to_be_bytes());
     }
-    b.push(CODECS);
+    // VideoWire, verified UDP probe and UDP. A legacy sender ignores these bits.
+    let modern = std::env::var_os("XDESK_LEGACY").is_none();
+    b.push(if modern { CODECS | 0x38 } else { CODECS });
     s.write_all(&b)
 }
 
@@ -664,7 +675,7 @@ fn may_take(phone: &str, proven: bool) -> bool {
 }
 
 /// The phone's id when it may stream to this computer.
-fn handshake(s: &mut TcpStream, id: &str, name: &str, ip: IpAddr, unproven: &mut Unproven) -> std::io::Result<Option<String>> {
+fn handshake(s: &mut TcpStream, id: &str, name: &str, ip: IpAddr, unproven: &mut Unproven) -> std::io::Result<Option<(String, [u8;32])>> {
     let hello_until = Instant::now() + HELLO_WITHIN;
     let mut head = [0u8; 5];
     by(s, hello_until)?;
@@ -705,14 +716,14 @@ fn handshake(s: &mut TcpStream, id: &str, name: &str, ip: IpAddr, unproven: &mut
     if proven {
         unproven.proven();
         welcome_ok(s, id, name, "")?;
-        return Ok(Some(phone));
+        return Ok(Some((phone, media::key(&token, &phone_nonce, &nonce))));
     }
     let code = GUARD.lock().unwrap().pairing_code();
     let shown = format!("{} {phone_name} {}", tr("在", "Type this code on"), tr("上输入这个配对码", ""));
     say(shown.trim(), &code);
     let pair_until = Instant::now() + PAIRING_WITHIN;
     let mut typed_any = false;
-    let result = (|| -> std::io::Result<Option<String>> {
+    let result = (|| -> std::io::Result<Option<(String, [u8;32])>> {
         loop {
             welcome(s, WELCOME_PAIR, id, name)?;
             let typed = read_string(s, pair_until)?;
@@ -724,7 +735,7 @@ fn handshake(s: &mut TcpStream, id: &str, name: &str, ip: IpAddr, unproven: &mut
                     save(&token_file, &new_token);
                     unproven.proven();
                     welcome_ok(s, id, name, &new_token)?;
-                    return Ok(Some(phone.clone()));
+                    return Ok(Some((phone.clone(), media::key(&new_token, &phone_nonce, &nonce))));
                 }
                 Code::Wrong => {}
                 Code::Refused => {
@@ -763,7 +774,7 @@ fn lan_addresses() -> String {
 }
 
 /// True when the phone ended the stream on purpose, false when the connection went away.
-fn stream_until_end(s: TcpStream, rx: &Receiver<Out>, sinks: &Sinks) -> std::io::Result<bool> {
+fn stream_until_end(s: TcpStream, rx: &Receiver<Out>, sinks: &Sinks, key: [u8;32]) -> std::io::Result<bool> {
     s.set_read_timeout(Some(LOST_AFTER))?;
     let usb = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     VIA_USB.store(usb, Ordering::Relaxed);
@@ -785,9 +796,13 @@ fn stream_until_end(s: TcpStream, rx: &Receiver<Out>, sinks: &Sinks) -> std::io:
     let ended = Arc::new(AtomicBool::new(false));
     let reader_ended = ended.clone();
     let reader_done = done.clone();
+    let (local, peer) = (s.local_addr()?, s.peer_addr()?);
+    sinks.audio.reset();
     let mut input = s;
+    sinks.picture.store(false, Ordering::Release);
     let reader_sinks = sinks.clone();
     let reader = std::thread::spawn(move || {
+        let mut media = media::Media::new(local, peer, key);
         let mut stream = Stream::default();
         let mut head = [0u8; 5];
         while input.read_exact(&mut head).is_ok() {
@@ -802,15 +817,21 @@ fn stream_until_end(s: TcpStream, rx: &Receiver<Out>, sinks: &Sinks) -> std::io:
             if input.read_exact(&mut p).is_err() {
                 break;
             }
-            if !stream.message(head[0], &p, &reader_sinks) {
+            if !stream.message(head[0], &p, &reader_sinks, &mut media) {
                 reader_ended.store(true, Ordering::Relaxed);
                 break;
             }
         }
+        drop(media);
+        reader_sinks.audio.reset();
         stream.drop_file();
         reader_done.store(true, Ordering::Relaxed);
         let _ = input.shutdown(Shutdown::Both);
     });
+    let connected = Instant::now();
+    let mut requested = false;
+    let mut recovery = None;
+    let mut retried = false;
     let mut last_out = Instant::now();
     let mut last_key_request = Instant::now() - Duration::from_secs(5);
     let mut last_time = Instant::now() - Duration::from_secs(5);
@@ -827,7 +848,29 @@ fn stream_until_end(s: TcpStream, rx: &Receiver<Out>, sinks: &Sinks) -> std::io:
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            if sinks.keyframe.swap(false, Ordering::Relaxed) && last_key_request.elapsed() > Duration::from_secs(1) {
+            // Beta.1 may reuse a suspended encoder after a same-size reconnect.
+            // Ask for an IDR first. Only if no picture arrives, cycle the surface
+            // once and restore the latest requested size (including user resizes).
+            if !requested && connected.elapsed() >= Duration::from_millis(700) {
+                requested = true;
+                if !sinks.picture.load(Ordering::Acquire) {
+                    sinks.keyframe.store(true, Ordering::Relaxed);
+                }
+            }
+            if !usb && !retried && connected.elapsed() >= Duration::from_secs(2)
+                && !sinks.picture.load(Ordering::Acquire) {
+                let (w,h) = *WANTED.lock().unwrap();
+                writer.write_all(&encoded(&Out::Size(w, if h > 250 { h-8 } else { h+8 })))?;
+                retried = true;
+                recovery = Some(Instant::now());
+                eprintln!("No first picture after key request, refreshing encoder surface");
+            }
+            if recovery.is_some_and(|t| t.elapsed() >= Duration::from_millis(450)) {
+                let (w,h) = *WANTED.lock().unwrap();
+                writer.write_all(&encoded(&Out::Size(w,h)))?;
+                recovery = None;
+            }
+            if last_key_request.elapsed() > Duration::from_millis(200) && sinks.keyframe.swap(false, Ordering::Relaxed) {
                 last_key_request = Instant::now();
                 writer.write_all(&framed(KEY_FRAME, &[]))?;
             }
@@ -858,7 +901,7 @@ fn connection(mut s: TcpStream, id: &str, name: &str, rx: &Mutex<Receiver<Out>>,
     let Ok(ip) = s.peer_addr().map(|a| a.ip()) else { return };
     // Connections that have not proved themselves are few, and each gets 10 seconds, a pairing 2 minutes
     let Some(mut unproven) = Unproven::admit(ip) else { return };
-    let phone = match handshake(&mut s, id, name, ip, &mut unproven) {
+    let (phone, key) = match handshake(&mut s, id, name, ip, &mut unproven) {
         Ok(Some(phone)) => phone,
         _ => return,
     };
@@ -871,7 +914,7 @@ fn connection(mut s: TcpStream, id: &str, name: &str, rx: &Mutex<Receiver<Out>>,
     *CURRENT.lock().unwrap() = s.try_clone().ok();
     *CURRENT_PHONE.lock().unwrap() = Some(phone);
     let rx = rx.lock().unwrap();
-    let ended = stream_until_end(s, &rx, sinks).unwrap_or_else(|e| {
+    let ended = stream_until_end(s, &rx, sinks, key).unwrap_or_else(|e| {
         eprintln!("connection ended: {e}");
         false
     });
@@ -1118,7 +1161,7 @@ fn watch_usb(path: Option<String>, name: String) {
 }
 
 /// Runs for as long as the program does.
-pub fn start(size: (u32, u32), video: SyncSender<Video>, audio: Sender<Vec<i16>>, keyframe: Arc<AtomicBool>) {
+pub fn start(size: (u32, u32), video: SyncSender<Video>, audio: Playout, keyframe: Arc<AtomicBool>) {
     let (tx, rx) = channel();
     let _ = OUT.set(tx);
     let (file_tx, file_rx) = channel::<PathBuf>();
@@ -1133,7 +1176,7 @@ pub fn start(size: (u32, u32), video: SyncSender<Video>, audio: Sender<Vec<i16>>
     *LAYOUT.lock().unwrap() = if saved.is_empty() { "us".into() } else { saved };
     say(how_to_connect(), "");
     let (id, name) = (stored_id("receiver_id"), computer_name());
-    let sinks = Sinks { video, audio, keyframe };
+    let sinks = Sinks { video, audio, keyframe, budget: Arc::default(), picture: Arc::new(AtomicBool::new(false)) };
     let rx = Arc::new(Mutex::new(rx));
     let listen_name = name.clone();
     std::thread::spawn(move || listen(rx, sinks, id, listen_name));

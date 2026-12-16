@@ -28,7 +28,34 @@ fn low_latency(on: bool) -> &'static str {
     }
 }
 
-fn items(low_latency_on: bool) -> [(&'static str, u8); 9] {
+static SYNC_ITEM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn sync_label() -> &'static str {
+    match crate::playout::VIDEO_DELAY_MS.load(Ordering::Relaxed) {
+        40 => tr("音画同步 · 画面延后 40 ms", "A/V sync · video +40 ms"),
+        80 => tr("音画同步 · 画面延后 80 ms", "A/V sync · video +80 ms"),
+        120 => tr("音画同步 · 画面延后 120 ms", "A/V sync · video +120 ms"),
+        _ => tr("音画同步 · 自动", "A/V sync · auto"),
+    }
+}
+
+pub fn cycle_sync() {
+    use crate::playout::VIDEO_DELAY_MS;
+    let delay = (VIDEO_DELAY_MS.load(Ordering::Relaxed) + 40) % 160;
+    VIDEO_DELAY_MS.store(delay, Ordering::Relaxed);
+    crate::net::save("video_delay_ms", &delay.to_string());
+    let item = SYNC_ITEM.load(Ordering::Relaxed);
+    if !item.is_null() {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            send1(item, "setTitle:", text(sync_label()));
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+    crate::net::toast(sync_label());
+}
+
+fn items(low_latency_on: bool) -> [(&'static str, u8); 10] {
     [
         (tr("主页    ⌃⌥H", "Home    ⌃⌥H"), tap::ACT_HOME),
         (tr("返回    ⌃⌥B", "Back    ⌃⌥B"), tap::ACT_BACK),
@@ -36,6 +63,7 @@ fn items(low_latency_on: bool) -> [(&'static str, u8); 9] {
         (tr("启动台    ⌃⌥R", "Launchpad    ⌃⌥R"), tap::ACT_RECENTS),
         (tr("全屏    ⌃⌥F", "Full screen    ⌃⌥F"), tap::ACT_FULLSCREEN),
         (low_latency(low_latency_on), tap::ACT_LOW_LATENCY),
+        (sync_label(), tap::ACT_SYNC),
         (tr("延迟面板    ⌃⌥D", "Latency panel    ⌃⌥D"), tap::ACT_PANEL),
         (tr("断开手机", "Disconnect the phone"), tap::ACT_DISCONNECT),
         (tr("检查更新", "Check for updates"), tap::ACT_UPDATE),
@@ -58,6 +86,10 @@ unsafe fn with_title(kind: &str, init: &str, title: &str) -> Id {
 
 /// After the window exists: SDL makes the main menu when it starts.
 pub fn install() {
+    let saved = crate::net::load("video_delay_ms");
+    if let Ok(ms @ (0 | 40 | 80 | 120)) = saved.parse::<u64>() {
+        crate::playout::VIDEO_DELAY_MS.store(ms, Ordering::Relaxed);
+    }
     let low_latency_on = crate::net::load("low_latency") != "0";
     unsafe {
         let pool = objc_autoreleasePoolPush();
@@ -76,6 +108,7 @@ pub fn install() {
                 let item = new_item(send0(class("NSMenuItem"), "alloc"), selector("initWithTitle:action:keyEquivalent:"), text(title), selector("clicked:"), empty);
                 send1(item, "setTarget:", target);
                 send1(item, "setTag:", action as usize as Id);
+                if action == tap::ACT_SYNC { SYNC_ITEM.store(item, Ordering::Relaxed); }
                 if action == tap::ACT_LOW_LATENCY {
                     // No check mark: the title itself says 开 or 关 (MacApp.dc.html)
                     send1(item, "setState:", null_mut());

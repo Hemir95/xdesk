@@ -86,6 +86,7 @@ pub const ACT_LOW_LATENCY: u8 = 37;
 pub const ACT_DISCONNECT: u8 = 200;
 /// Only in the menu: about this app, looking for updates.
 pub const ACT_ABOUT: u8 = 202;
+pub const ACT_SYNC: u8 = 204;
 pub const ACT_UPDATE: u8 = 203;
 const CHORD_KEYS: [u8; 6] = [ACT_BACK, ACT_HOME, ACT_RECENTS, ACT_FULLSCREEN, ACT_PANEL, ACT_LOW_LATENCY];
 /// Linux codes of Ctrl and Alt, and of Command where FEATURES bit 1 sends it as Meta: what made a character must not

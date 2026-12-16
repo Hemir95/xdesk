@@ -1812,8 +1812,11 @@ final class WirelessDisplay {
             synchronized (writeLock) { videoFormat(desktopCodec, width, height, false); }
             sendFeatures();
             sendSettings();
+            // Suspension belongs to the codec. A same-size reconnect can exit pump
+            // while suspended and reuse the very same codec on the next iteration.
+            boolean suspended = false;
             while (true) {
-                pump(encoder, died, id);
+                suspended = pump(encoder, died, id, suspended);
                 int[] size = resizeTo;
                 resizeTo = null;
                 if (size == null || !running || died[0]) return died[0];
@@ -1850,6 +1853,7 @@ final class WirelessDisplay {
                 encoder.release();
                 input.release();
                 encoder = resized;
+                suspended = false;
                 input = resizedInput;
                 streamWidth = width;
                 streamHeight = height;
@@ -2178,14 +2182,13 @@ final class WirelessDisplay {
         encoder.setParameters(b);
     }
 
-    private void pump(MediaCodec encoder, boolean[] died, int id) throws IOException {
+    private boolean pump(MediaCodec encoder, boolean[] died, int id, boolean suspended) throws IOException {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         WirelessRate rate = new WirelessRate();
         writeNanos.set(0);
         long lastBitrateCheck = SystemClock.uptimeMillis(), peakNs = 0;
         android.hardware.display.DisplayManager dm = context.getSystemService(android.hardware.display.DisplayManager.class);
         long checked = SystemClock.uptimeMillis();
-        boolean suspended = false;
         while (running && !died[0] && resizeTo == null) {
             // The encoder rests while nobody can receive (a receiver dropped, DISPLAY.md §5.4: it starts again from the
             // key frame restartStream asks for) or while a Mac passthrough sends the picture itself (MacPass)
@@ -2286,6 +2289,7 @@ final class WirelessDisplay {
                 encoder.releaseOutputBuffer(index, false);
             }
         }
+        return suspended;
     }
 
     private static final class StartedEncoder {

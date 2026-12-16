@@ -11,6 +11,7 @@ mod menu;
 mod net;
 mod overlay;
 mod stats;
+mod playout;
 mod tap;
 mod update;
 mod vt;
@@ -20,7 +21,7 @@ use net::{out, Out, Video};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use overlay::Image;
-use sdl2::audio::{AudioQueue, AudioSpecDesired};
+use sdl2::audio::AudioSpecDesired;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::mouse::MouseButton;
 use sdl2::pixels::{Color, PixelFormatEnum};
@@ -28,7 +29,7 @@ use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Canvas, Texture, TextureCreator};
 use sdl2::video::{FullscreenType, Window, WindowContext};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tap::{ACT_ABOUT, ACT_BACK, ACT_DISCONNECT, ACT_FULLSCREEN, ACT_HOME, ACT_LOW_LATENCY, ACT_PANEL, ACT_RECENTS, ACT_UPDATE};
@@ -37,10 +38,6 @@ use vt::{Failure, VtDecoder};
 /// A window being dragged: the phone is asked for the new size once it stops.
 const RESIZE_SETTLE: Duration = Duration::from_millis(120);
 const SAVE_WINDOW_SETTLE: Duration = Duration::from_millis(500);
-/// Bytes of sound allowed to wait, 150 ms of 48 kHz stereo: more is dropped so the sound stays with the picture.
-const MAX_QUEUED: u32 = 28800;
-/// Over a cable very little goes astray: 50 ms.
-const MAX_QUEUED_USB: u32 = 9600;
 const PERMISSION_POLL: Duration = Duration::from_secs(1);
 const PANEL_EVERY: Duration = Duration::from_millis(500);
 /// How often to look whether the window's screen changed its scale or refresh rate.
@@ -129,21 +126,31 @@ fn software_decode(decoder: &mut Decoder, data: &[u8], latest: &Mutex<Option<Fra
 }
 
 /// VideoToolbox while it works, the software decoder from the moment it does not.
-fn decode_thread(videos: std::sync::mpsc::Receiver<Video>, latest: Arc<Mutex<Option<Frame>>>, need_key: Arc<AtomicBool>) {
+fn decode_thread(audio: playout::Playout, videos: std::sync::mpsc::Receiver<Video>, latest: Arc<Mutex<Option<Frame>>>, need_key: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut hardware = VtDecoder::new(latest.clone());
         let mut software: Option<Decoder> = None;
+        let mut timeline = playout::Timeline::default();
         for v in videos {
-            let (data, arrival) = match v {
+            let (data, arrival, pts) = match v {
                 Video::Reset => {
+                    timeline = playout::Timeline::default();
                     hardware.reset();
                     if software.is_some() {
                         software = Some(Decoder::new().expect("H.264 decoder"));
                     }
                     continue;
                 }
-                Video::Data(d, arrival) => (d, arrival),
+                Video::Data(d, arrival, pts, _budget) => (d, arrival, pts),
             };
+            if pts != 0 {
+                let extra = timeline.compensation(pts, arrival);
+                let target = Instant::now() + audio.wait(pts, arrival, extra);
+                let due = timeline.deadline(pts, arrival, target);
+                if let Some(delay) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(delay);
+                }
+            }
             stats::decoding(arrival);
             let began = Instant::now();
             if let Some(decoder) = software.as_mut() {
@@ -313,14 +320,14 @@ fn main() -> Result<(), String> {
     let mut texture_nv12 = false;
 
     let spec = AudioSpecDesired { freq: Some(48000), channels: Some(2), samples: Some(512) };
-    let sound: AudioQueue<i16> = audio.open_queue(None, &spec)?;
+    let audio_tx = playout::Playout::default();
+    let sound = audio.open_playback(None, &spec, |_| audio_tx.clone())?;
     sound.resume();
 
-    let (video_tx, video_rx) = sync_channel(30);
-    let (audio_tx, audio_rx) = channel::<Vec<i16>>();
+    let (video_tx, video_rx) = sync_channel(64);
     let need_key = Arc::new(AtomicBool::new(false));
     let latest = Arc::new(Mutex::new(None::<Frame>));
-    decode_thread(video_rx, latest.clone(), need_key.clone());
+    decode_thread(audio_tx.clone(), video_rx, latest.clone(), need_key.clone());
     let mut screen = screen_of(&canvas, &video);
     net::set_screen(screen.0, screen.1);
     net::start(canvas.output_size()?, video_tx, audio_tx, need_key);
@@ -340,6 +347,7 @@ fn main() -> Result<(), String> {
     let mut resize_at: Option<Instant> = None;
     let mut save_window_at: Option<Instant> = None;
     let mut last_permission_look = Instant::now();
+    let mut cadence = stats::Cadence::default();
     let mut last_panel = Instant::now() - PANEL_EVERY;
     let mut panel_image: Option<Words> = None;
     let mut dirty = true;
@@ -544,6 +552,7 @@ fn main() -> Result<(), String> {
                     menu::set_low_latency(low_latency);
                     net::toast(if low_latency { tr("低延迟模式：开", "Low latency: on") } else { tr("低延迟模式：关（垂直同步）", "Low latency: off (vertical sync)") });
                 }
+                tap::ACT_SYNC => menu::cycle_sync(),
                 ACT_DISCONNECT => net::disconnect(),
                 ACT_ABOUT => {
                     net::toast(&format!("XDesk {}", update::version()));
@@ -690,12 +699,6 @@ fn main() -> Result<(), String> {
                 None => None,
             };
         }
-        let most_queued = if net::VIA_USB.load(Ordering::Relaxed) { MAX_QUEUED_USB } else { MAX_QUEUED };
-        while let Ok(pcm) = audio_rx.try_recv() {
-            if sound.size() < most_queued {
-                sound.queue_audio(&pcm)?;
-            }
-        }
         if texture.is_some() && !net::KEEP_PICTURE.load(Ordering::Relaxed) {
             texture = None;
             picture = (0, 0);
@@ -806,6 +809,7 @@ fn main() -> Result<(), String> {
         canvas.present();
         if new_picture {
             stats::presented();
+            cadence.present();
         }
     }
     remember_window(&canvas);

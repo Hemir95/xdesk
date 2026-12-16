@@ -5,81 +5,25 @@
 #include <opus.h>
 
 #define JNI(name) Java_io_github_rasulnurmamedow_moonlighthost_Moonlight_##name
-typedef struct {
-    RTP_VIDEO_QUEUE queue;
-    size_t used;
-    uint8_t bytes[4 * 255 * ML_PAYLOAD];
-} Receiver;
-
-void queueRtpPacket(PRTP_VIDEO_QUEUE q, PRTPV_QUEUE_ENTRY entry) {
-    Receiver* r = (Receiver*)q;
-    if (r->used <= sizeof(r->bytes) - ML_PAYLOAD) {
-        memcpy(r->bytes + r->used, (uint8_t*)entry->packet + 32, ML_PAYLOAD);
-        r->used += ML_PAYLOAD;
-    } else r->used = SIZE_MAX;
-    free(entry->packet);
-}
+#include "receiver.h"
 
 JNIEXPORT jlong JNICALL JNI(openQueue)(JNIEnv* env, jclass cls) {
-    Receiver* r = calloc(1, sizeof(*r));
-    if (r) RtpvInitializeQueue(&r->queue);
-    return (jlong)(intptr_t)r;
+    return (jlong)(intptr_t)xd_new();
 }
-
 JNIEXPORT void JNICALL JNI(closeQueue)(JNIEnv* env, jclass cls, jlong ptr) {
-    Receiver* r = (Receiver*)(intptr_t)ptr;
-    if (!r) return;
-    RtpvCleanupQueue(&r->queue);
-    free(r);
+    xd_free((Receiver*)(intptr_t)ptr);
 }
-
-// The 16-byte per-offer cookie has already been checked. The NV fields are
-// little endian on every supported Android ABI. Reject inconsistent shard maps
-// before passing a packet to the upstream queue, whose assertions are debug-only.
 JNIEXPORT jint JNICALL JNI(push)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray src, jbyteArray dst) {
     Receiver* r = (Receiver*)(intptr_t)ptr;
-    if (!r || (*env)->GetArrayLength(env,src) < 16 + ML_PACKET) return 0;
-    RTP_VIDEO_QUEUE* q = &r->queue;
-    uint8_t* mem = malloc(ML_PACKET + sizeof(RTPV_QUEUE_ENTRY));
-    if (!mem) return 0;
-    (*env)->GetByteArrayRegion(env,src,16,ML_PACKET,(jbyte*)mem);
-    RTP_PACKET* p = (RTP_PACKET*)mem;
-    NV_VIDEO_PACKET* nv = (NV_VIDEO_PACKET*)(mem + 16);
-    p->sequenceNumber = ntohs(p->sequenceNumber);
-    p->timestamp = ntohl(p->timestamp);
-    unsigned count = nv->fecInfo >> 22, index = (nv->fecInfo >> 12) & 1023;
-    unsigned pct = (nv->fecInfo >> 4) & 255, parity = (count*pct+99)/100;
-    unsigned block = (nv->multiFecBlocks >> 4) & 3, last = nv->multiFecBlocks >> 6;
-    if (p->header != 0x90 || p->packetType != 0 || count == 0 || count+parity > 255 ||
-        (pct != 20 && pct != 0) || index >= count+parity || block > last ||
-        (nv->multiFecBlocks & 15) || (nv->fecInfo & 15)) goto reject;
-    if (q->currentFrameNumber == nv->frameIndex) {
-        if ((q->pendingFecBlockList.count || q->completedFecBlockList.count) &&
-            last != q->multiFecLastBlockNumber) goto reject;
-        if (q->pendingFecBlockList.count && block == q->multiFecCurrentBlockNumber &&
-            (count != q->bufferDataPackets || pct != q->fecPercentage ||
-             U16(p->sequenceNumber-index) != q->bufferLowestSequenceNumber)) goto reject;
-    }
-    r->used = 0;
-    if (RtpvAddPacket(q,p,ML_PACKET,(PRTPV_QUEUE_ENTRY)(mem+ML_PACKET)) != RTPF_RET_QUEUED)
-        goto reject;
-    // The queue now owns mem, even if it submitted (and freed) the entire frame.
-    if (!r->used || r->used > sizeof(r->bytes)) return 1;
-    unsigned tail = r->bytes[4] | (r->bytes[5] << 8);
-    if (!tail || tail > ML_PAYLOAD || r->bytes[0] != 1 ||
-        (r->bytes[3] != 1 && r->bytes[3] != 2)) return 1;
-    size_t n = r->used - ML_PAYLOAD + tail;
-    if (n < 16 + 24 || n > (size_t)(*env)->GetArrayLength(env,dst)) return 1;
-    (*env)->SetByteArrayRegion(env,dst,0,(jsize)n,(jbyte*)r->bytes);
-    return (jint)n;
-reject:
-    free(mem);
-    return 0;
+    uint8_t packet[16 + ML_PACKET];
+    if (!r || (*env)->GetArrayLength(env,src) < sizeof(packet)) return 0;
+    (*env)->GetByteArrayRegion(env,src,0,sizeof(packet),(jbyte*)packet);
+    int n = xd_push(r, packet, sizeof(packet), NULL, (*env)->GetArrayLength(env,dst));
+    if (n > 1) (*env)->SetByteArrayRegion(env,dst,0,n,(const jbyte*)xd_frame(r));
+    return n;
 }
-
 JNIEXPORT jint JNICALL JNI(repaired)(JNIEnv* env, jclass cls, jlong ptr) {
-    Receiver* r = (Receiver*)(intptr_t)ptr;
-    return r ? atomic_load(&r->queue.stats.packetCountFecRecovered) : 0;
+    return xd_repaired((Receiver*)(intptr_t)ptr);
 }
 
 JNIEXPORT jlong JNICALL JNI(openAudio)(JNIEnv* env, jclass cls) {

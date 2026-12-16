@@ -5,7 +5,7 @@ set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 add_subdirectory(opus)
 add_library(moonlighthost SHARED
-    opus_jni.c fec_jni.c bridge.c common/RtpVideoQueue.c
+    opus_jni.c fec_jni.c bridge.c receiver.c common/RtpVideoQueue.c
     nanors/rs.c nanors/deps/obl/oblas_common.c nanors/deps/obl/oblas_lite.c)
 target_include_directories(moonlighthost PRIVATE opus/include nanors nanors/deps nanors/deps/obl common)
 target_link_libraries(moonlighthost PRIVATE opus)
