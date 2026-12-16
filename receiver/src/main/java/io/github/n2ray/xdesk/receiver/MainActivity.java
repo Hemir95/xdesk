@@ -159,7 +159,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
         }
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         // The input method may cover the picture's bottom; panning it would move what the touches land on
-        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         receiver.downloads = new Downloads(this, where -> ui.post(() ->
                 Toast.makeText(this, getString(R.string.file_saved, where), Toast.LENGTH_LONG).show()));
@@ -191,6 +192,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
         root.addView(cursor, new FrameLayout.LayoutParams(1, 1, Gravity.TOP | Gravity.START));
         control = new Control(receiver, view, ui, this::placeCursor);
         ime = new ImeView(this, control);
+        // On TV the first focusable editor opens the system keyboard even without a tap.
+        ime.setVisibility(View.GONE);
         root.addView(ime, new FrameLayout.LayoutParams(1, 1));
         root.setOnTouchListener((v, e) -> controlling() && control.onTouch(e));
         root.setOnHoverListener((v, e) -> controlling() && control.onMouse(e));
@@ -386,13 +389,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
 
     private void showKeyboard() {
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        ime.requestFocus();
-        if (imm != null) imm.showSoftInput(ime, InputMethodManager.SHOW_FORCED);
+        if (imm == null || !controlling()) return;
+        ime.setVisibility(View.VISIBLE);
+        if (ime.requestFocus()) imm.showSoftInput(ime, 0);
+        else ime.setVisibility(View.GONE);
     }
 
     private void hideKeyboard() {
+        if (ime.getVisibility() == View.GONE) return;
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) imm.hideSoftInputFromWindow(ime.getWindowToken(), 0);
+        ime.setVisibility(View.GONE);
     }
 
     /** Streaming, and this device said it works the phone. */
@@ -468,6 +475,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Re
     @Override
     protected void onStop() {
         started = false;
+        hideKeyboard();
         update();
         displays.unregisterDisplayListener(displayListener);
         if (clipboard != null) clipboard.removePrimaryClipChangedListener(clipChanged);

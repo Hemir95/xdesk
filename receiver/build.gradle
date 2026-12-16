@@ -11,8 +11,8 @@ android {
         minSdkVersion 21
         targetSdkVersion 34
         // Signed receivers share an application ID and certificate with xdesx.
-        // Match xdesx 1.0.1 in both directions. Coordinate the next bump across both repos.
-        versionCode 10001
+        // Match xdesx 1.0.2 in both directions. Coordinate the next bump across both repos.
+        versionCode 10002
         versionName xdeskVersionName
     }
 
