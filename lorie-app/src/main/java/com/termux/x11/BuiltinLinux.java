@@ -1104,7 +1104,10 @@ final class BuiltinLinux {
         long now = android.os.SystemClock.uptimeMillis();
         if (now - desktopCheckedAt < 2000) return desktopSeen;
         boolean seen = false;
-        if (state() == State.RUNNING) for (int p : ours()) if (cmdline(p).contains("xfce4-panel")) { seen = true; break; }
+        if (state() == State.RUNNING) for (int p : ours()) {
+            String cmd = cmdline(p);
+            if (cmd.contains("xfce4-panel") || cmd.contains("plasmashell")) { seen = true; break; }
+        }
         desktopSeen = seen;
         desktopCheckedAt = now;
         return seen;

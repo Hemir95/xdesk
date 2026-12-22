@@ -45,7 +45,7 @@ jobs:
         [ -n "$KEYSTORE_B64" ] || { echo "No signing key"; exit 1; }
         export XDESK_KEYSTORE="$RUNNER_TEMP/fork.p12"
         echo "$KEYSTORE_B64" | base64 -d > "$XDESK_KEYSTORE"
-        ./gradlew -PxdeskVersion=0.9.1 :input-core:test :lorie-app:assembleStandaloneRelease
+        ./gradlew -PxdeskVersion=0.9.2 :input-core:test :lorie-app:assembleStandaloneRelease
         rm -f "$XDESK_KEYSTORE"
         mkdir out
         cp lorie-app/build/outputs/apk/standalone/release/termux-x11-universal-release.apk out/xdesk-monitor.apk

@@ -29,6 +29,7 @@ case "$1" in
     rm -f "$f"
     [ -r /tmp/xdesk-env ] && . /tmp/xdesk-env
     p=$(pgrep -o -x xfce4-session 2>/dev/null)
+    [ -n "$p" ] || p=$(pgrep -o -x plasmashell 2>/dev/null)
     [ -n "$p" ] || p=$(pgrep -o -x xfwm4 2>/dev/null)
     if [ -n "$p" ]; then
         a=$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -1)

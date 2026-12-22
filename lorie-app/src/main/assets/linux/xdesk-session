@@ -198,5 +198,25 @@ if [ "${XDESK_APPS_ONLY:-0}" = 1 ]; then
     if [ "$1" = --bus ]; then xfsettingsd --daemon >/dev/null 2>&1; exec xfwm4; fi
     exec dbus-launch --exit-with-session sh -c 'xfsettingsd --daemon >/dev/null 2>&1; exec xfwm4'
 fi
-[ "$1" != --bus ] || exec startxfce4
-exec dbus-launch --exit-with-session startxfce4
+# KDE Plasma instead of XFCE once it is installed (startplasma-x11), unless ~/.config/xdesk-desktop says "xfce". XFCE
+# comes up when Plasma ends right after its start, so a broken Plasma never leaves an empty screen
+run='
+if command -v startplasma-x11 >/dev/null 2>&1 && [ "$(cat "$HOME/.config/xdesk-desktop" 2>/dev/null)" != xfce ]; then
+    if [ ! -e "$HOME/.config/xdesk-plasma-ready" ]; then
+        # No systemd here; the lock screen cannot check a password; the file indexer only costs battery
+        kwriteconfig6 --file startkderc --group General --key systemdBoot false
+        kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
+        kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false
+        kwriteconfig6 --file baloofilerc --group "Basic Settings" --key Indexing-Enabled false
+        : >"$HOME/.config/xdesk-plasma-ready"
+    fi
+    export XDG_SESSION_TYPE=x11
+    began=$(date +%s)
+    startplasma-x11
+    [ $(($(date +%s) - began)) -lt 30 ] || exit 0
+    echo "Plasma ended right after its start, XFCE instead" >&2
+    unset XDG_SESSION_TYPE
+fi
+exec startxfce4'
+[ "$1" != --bus ] || exec sh -c "$run"
+exec dbus-launch --exit-with-session sh -c "$run"

@@ -12,6 +12,13 @@ if [ -n "$p" ]; then
     a=$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -1)
     [ -n "$a" ] && export DBUS_SESSION_BUS_ADDRESS="$a"
 fi
+if command -v plasmashell >/dev/null 2>&1 && [ "$(cat "$HOME/.config/xdesk-desktop" 2>/dev/null)" != xfce ]; then
+    export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
+    pgrep -x kwin_x11 >/dev/null 2>&1 || setsid kwin_x11 --replace </dev/null >>/tmp/xdesk-desktop.log 2>&1 &
+    pgrep -x plasmashell >/dev/null 2>&1 || setsid plasmashell </dev/null >>/tmp/xdesk-desktop.log 2>&1 &
+    wait
+    exit
+fi
 pgrep -x xfdesktop >/dev/null 2>&1 || setsid xfdesktop </dev/null >>/tmp/xdesk-desktop.log 2>&1 &
 pgrep -x xfce4-panel >/dev/null 2>&1 || setsid xfce4-panel </dev/null >>/tmp/xdesk-desktop.log 2>&1 &
 wait
