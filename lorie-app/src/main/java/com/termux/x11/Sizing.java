@@ -99,7 +99,7 @@ public final class Sizing {
             return (m.densityDpi > 0 ? m.densityDpi / 160f : 1f) * distance(CAR);
         }
         if (d.getDisplayId() == WirelessDisplay.displayId()) return WirelessDisplay.get(c).screenB(p.kind);
-        return wiredB(d, p.kind);
+        return wiredB(MonitorBridge.panelOf(c, d), p.kind);
     }
 
     /**

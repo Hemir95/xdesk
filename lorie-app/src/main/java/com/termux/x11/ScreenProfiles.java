@@ -73,7 +73,7 @@ final class ScreenProfiles {
             String k = WirelessDisplay.get(c).screenKey();
             if (k != null) return k;
         }
-        return wiredKey(d);
+        return wiredKey(MonitorBridge.panelOf(c, d));
     }
 
     Profile of(Context c, Display d) {

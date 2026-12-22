@@ -32,6 +32,12 @@ public final class TargetDisplay {
             Display d = dm.getDisplay(wireless);
             if (d != null) return d;
         }
+        // A monitor that takes no activities is shown a display of XDesk's own, which is the external one then
+        int bridge = MonitorBridge.displayId();
+        if (bridge != Display.INVALID_DISPLAY) {
+            Display d = dm.getDisplay(bridge);
+            if (d != null) return d;
+        }
         for (Display d : dm.getDisplays()) if (isReal(d)) return d;
         return null;
     }
@@ -63,7 +69,9 @@ public final class TargetDisplay {
     static boolean isReal(Display d) {
         if (d == null || d.getDisplayId() == Display.DEFAULT_DISPLAY || isCar(d)) return false;
         // XDesk's wireless display is a virtual one, but XDesk uses it as an external display in every way
-        if (d.getDisplayId() == WirelessDisplay.displayId()) return true;
+        if (d.getDisplayId() == WirelessDisplay.displayId() || MonitorBridge.isBridge(d)) return true;
+        // Nothing can be put on it: MonitorBridge's display stands for it once it is there
+        if (MonitorBridge.needed(d)) return false;
         try {
             int type = (Integer) Display.class.getMethod("getType").invoke(d);
             return type == TYPE_EXTERNAL || type == TYPE_WIFI || type == TYPE_OVERLAY;
