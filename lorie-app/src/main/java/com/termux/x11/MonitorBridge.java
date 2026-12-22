@@ -170,8 +170,8 @@ final class MonitorBridge {
             @Override public void onServiceConnected(ComponentName name, IBinder binder) {
                 IInjector i = binder != null && binder.pingBinder() ? IInjector.Stub.asInterface(binder) : null;
                 if (gen == generation && i != null) connected(i, gen);
-                // Too late. The session is another one's by now or nobody's: end it
-                else if (i != null) worker.execute(() -> shutdown(i));
+                // Too late. Through Shizuku a newer start has this same injector: it is not ours to end then
+                else if (i != null && (connection == null || !viaShizuku)) worker.execute(() -> shutdown(i));
             }
             @Override public void onServiceDisconnected(ComponentName name) {
                 lost(gen);
@@ -316,11 +316,19 @@ final class MonitorBridge {
         }
         worker.execute(() -> {
             if (i != null) shutdown(i);
+            // Shizuku's process is this session's alone, and does not always end by itself
+            if (i != null && shizuku) destroy(i);
             ui.post(() -> {
                 // The connection is Shizuku's only one of its kind: not from under a new start
                 if (connection == null) AppSession.get(context).closeWirelessInjector(c, shizuku);
             });
         });
+    }
+
+    private static void destroy(IInjector i) {
+        try {
+            i.destroy();
+        } catch (RemoteException | RuntimeException ignored) { }
     }
 
     private static void shutdown(IInjector i) {

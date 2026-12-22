@@ -879,7 +879,11 @@ final class AppSession {
 
     /** After the injector's shutdown. A built-in session needs nothing more. */
     void closeWirelessInjector(ServiceConnection c, boolean viaShizuku) {
-        if (viaShizuku && wirelessArgs != null && Shizuku.pingBinder()) Shizuku.unbindUserService(wirelessArgs, c, true);
+        if (!viaShizuku || wirelessArgs == null || !Shizuku.pingBinder()) return;
+        // Without remove first: only that forgets the connection. With remove alone Shizuku keeps it when the process
+        // does not die, and hands it the next injector too
+        Shizuku.unbindUserService(wirelessArgs, c, false);
+        Shizuku.unbindUserService(wirelessArgs, c, true);
     }
 
     /** This injector still belongs to the session that was started with this generation: stop() may have come since. */
