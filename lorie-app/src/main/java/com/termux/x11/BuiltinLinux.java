@@ -58,7 +58,8 @@ final class BuiltinLinux {
     private static final String VIDEO_HELPER = "libtermux_va.so";
     private static final String PREFS = "builtin_linux", PREF_GPU = "gpu";
     /** SSH access (docs/design-ssh-access.md in n2ray/xdesk-linux): on or off, also from the network, the public keys. */
-    private static final String PREF_SSH = "ssh", PREF_SSH_LAN = "ssh_lan", PREF_SSH_KEYS = "ssh_keys";
+    private static final String PREF_SSH = "ssh", PREF_SSH_LAN = "ssh_lan", PREF_SSH_KEYS = "ssh_keys",
+        PREF_SSH_BOOT = "ssh_boot";
     static final int SSH_PORT = 8222;
     private static final int X_WAIT_MS = 20000;
     /** xdesk-update: how long a start waits for the system's XDesk package (it starts the desktop either way) */
@@ -849,6 +850,14 @@ final class BuiltinLinux {
 
     boolean sshEnabled() { return c.getSharedPreferences(PREFS, 0).getBoolean(PREF_SSH, false); }
     boolean sshLan() { return c.getSharedPreferences(PREFS, 0).getBoolean(PREF_SSH_LAN, false); }
+
+    /** SSH starts with the phone and comes back when Android ended it, without the desktop. */
+    boolean sshBoot() { return sshEnabled() && c.getSharedPreferences(PREFS, 0).getBoolean(PREF_SSH_BOOT, false); }
+
+    void setSshBoot(boolean on) {
+        c.getSharedPreferences(PREFS, 0).edit().putBoolean(PREF_SSH_BOOT, on).apply();
+        changed();
+    }
 
     /** On: the server starts now (alone, or next to the desktop). Off: it stops, with its sessions. */
     void setSsh(boolean on) {

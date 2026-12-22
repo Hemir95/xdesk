@@ -204,6 +204,7 @@ final class BuiltinLinuxPage {
         if (phase == BuiltinLinux.SSH_IDLE && up)
             s.linkRow(ssh, c.getString(R.string.xd_bl_ssh_restart), c.getString(R.string.xd_bl_ssh_restart_note), "", bl::restartSsh);
         s.switchRow(ssh, c.getString(R.string.xd_bl_ssh_lan), c.getString(R.string.xd_bl_ssh_lan_note), bl.sshLan(), bl::setSshLan);
+        s.switchRow(ssh, c.getString(R.string.xd_bl_ssh_boot), c.getString(R.string.xd_bl_ssh_boot_note), bl.sshBoot(), bl::setSshBoot);
         java.util.List<String> keys = bl.sshKeys();
         if (keys.isEmpty()) s.infoRow(ssh, c.getString(R.string.xd_bl_ssh_no_keys), c.getString(R.string.xd_bl_ssh_no_keys_note), null);
         for (final String k : keys) {

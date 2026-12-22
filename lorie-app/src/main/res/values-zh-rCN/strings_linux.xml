@@ -78,6 +78,8 @@
     <string name="xd_bl_ssh_stopping">正在停止…</string>
     <string name="xd_bl_ssh_lan">也允许局域网和 Tailscale 连接</string>
     <string name="xd_bl_ssh_lan_note">关：只有这台手机（127.0.0.1）能连。开：其他设备有已授权的密钥也能登录</string>
+    <string name="xd_bl_ssh_boot">随手机启动</string>
+    <string name="xd_bl_ssh_boot_note">只启动 SSH，不启动桌面，在后台运行：供代理或工具在这里计算</string>
     <string name="xd_bl_ssh_no_keys">还没有公钥</string>
     <string name="xd_bl_ssh_no_keys_note">加上公钥之前，谁都登录不了</string>
     <string name="xd_bl_ssh_key_remove">删除</string>

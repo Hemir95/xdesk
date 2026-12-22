@@ -4,6 +4,12 @@
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- The built-in Linux with SSH alone: at the start of the phone (mediaPlayback may not start then), or asked by an
+         app signed with the same key -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <permission android:name="${applicationId}.permission.START_LINUX" android:protectionLevel="signature|development"
+        android:label="Start the built-in Linux" />
     <!-- 自己打开无线调试之前，看有没有 Wi-Fi -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 外接屏上放 Mac 画面时按住 Wi-Fi 低延迟模式（MacClient） -->
@@ -74,7 +80,16 @@
             </intent-filter>
         </activity>
         <service android:name="com.termux.x11.DesktopService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="false" />
-        <service android:name="com.termux.x11.LinuxService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="false" />
+        <service android:name="com.termux.x11.LinuxService" android:exported="true" android:permission="${applicationId}.permission.START_LINUX"
+            android:foregroundServiceType="specialUse" android:stopWithTask="false">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Runs the user's built-in Linux system and its SSH server" />
+        </service>
+        <receiver android:name="com.termux.x11.LinuxBootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <!-- 外屏上的通知（NOTIFY.md）：系统在用户给了通知使用权后绑定它，所以必须导出（BIND 权限只允许系统绑） -->
         <service android:name="com.termux.x11.NotifyService" android:exported="true" android:label="@string/xd_notify_service"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">

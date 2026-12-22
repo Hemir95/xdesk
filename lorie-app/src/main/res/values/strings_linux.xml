@@ -78,6 +78,8 @@
     <string name="xd_bl_ssh_stopping">Stopping…</string>
     <string name="xd_bl_ssh_lan">Also from the local network and Tailscale</string>
     <string name="xd_bl_ssh_lan_note">Off: only from this phone (127.0.0.1). On: other devices with an allowed key can log in</string>
+    <string name="xd_bl_ssh_boot">Start with the phone</string>
+    <string name="xd_bl_ssh_boot_note">SSH alone, without the desktop, in the background: for an agent or tools that compute here</string>
     <string name="xd_bl_ssh_no_keys">No keys yet</string>
     <string name="xd_bl_ssh_no_keys_note">Nobody can log in until you add a public key</string>
     <string name="xd_bl_ssh_key_remove">Remove</string>

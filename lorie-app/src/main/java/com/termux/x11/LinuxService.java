@@ -18,10 +18,14 @@ import android.os.PowerManager;
  * Its notification can also keep the CPU awake, as Termux's does (owner, 24 November): with the screen off and only
  * SSH running nothing else holds a wake lock, and the phone sleeps under an open SSH session. Off by default; it goes
  * with the service.
+ *
+ * ACTION_SSH starts the system with SSH alone, no desktop and no window: when the phone starts (LinuxBootReceiver), and
+ * for apps that hold this app's START_LINUX permission (signed with the same key), as a local agent that computes there.
  */
 public class LinuxService extends Service {
     private static final String CHANNEL = "builtin_linux";
     private static final String ACTION_STOP = "stop", ACTION_WAKE = "wake";
+    static final String ACTION_SSH = "io.github.hemir95.xdesk.START_LINUX";
     private static final int ID = 7140;
     private PowerManager.WakeLock wake;
 
@@ -40,8 +44,14 @@ public class LinuxService extends Service {
         }
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.xd_bl_title), NotificationManager.IMPORTANCE_LOW));
-        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        return START_NOT_STICKY;
+        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        BuiltinLinux linux = BuiltinLinux.get(this);
+        // A null action after the process was ended: the system brings the service back (sticky), and SSH with it
+        if (ACTION_SSH.equals(action) || intent == null) {
+            if (linux.installed() && linux.sshEnabled()) linux.startSsh();
+            else if (linux.state() != BuiltinLinux.State.RUNNING && linux.state() != BuiltinLinux.State.STARTING) stopSelf();
+        }
+        return linux.sshBoot() ? START_STICKY : START_NOT_STICKY;
     }
 
     private Notification notification() {
