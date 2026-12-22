@@ -28,7 +28,7 @@ def signingConfig = project(':lorie-app').android.signingConfigs.findByName('rel
 def keyStore = java.security.KeyStore.getInstance(signingConfig.storeType ?: java.security.KeyStore.getDefaultType())
 keyStore.load(new FileInputStream(signingConfig.storeFile), signingConfig.storePassword.toCharArray())
 
-ext.targetApplicationId = "io.github.n2ray.xdesk.x11"
+ext.targetApplicationId = "io.github.hemir95.xdesk"
 ext.embeddedApplicationId = "com.termux"
 
 android.defaultConfig.buildConfigField "String", "APPLICATION_ID", "\"$targetApplicationId\""

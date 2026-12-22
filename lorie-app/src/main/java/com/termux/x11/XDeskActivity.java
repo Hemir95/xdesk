@@ -542,7 +542,11 @@ public class XDeskActivity extends Activity {
         @Override public void onDisplayAdded(int id) {
             // 只管外接屏。车机的显示器要等 CarActivity 起来才认得出（carChanged），Android Auto 别的显示器都不管
             Display added = displays.getDisplay(id);
-            if (!TargetDisplay.isReal(added)) return;
+            if (!TargetDisplay.isReal(added)) {
+                // A monitor that takes no activities comes back here as MonitorBridge's display
+                if (MonitorBridge.needed(added)) MonitorBridge.get(XDeskActivity.this).check();
+                return;
+            }
             realDisplays.add(id);
             // A screen to dim beside appeared, even before anything is opened on it.
             if (!dimmed) bumpIdle();
@@ -577,6 +581,7 @@ public class XDeskActivity extends Activity {
             ui.postDelayed(homeAgain, HOME_AGAIN_MS);
         }
         @Override public void onDisplayRemoved(int id) {
+            MonitorBridge.get(XDeskActivity.this).panelRemoved(id);
             MacLogin.displayGone(id);
             SwitcherOverlay.hide(switcherHost);
             if (contentKey != null && id == contentDisplay && !contentKey.startsWith(LinuxSource.PREFIX)) {
@@ -617,6 +622,7 @@ public class XDeskActivity extends Activity {
             refocusSelf();
         }
         @Override public void onDisplayChanged(int id) {
+            MonitorBridge.get(XDeskActivity.this).panelChanged(displays.getDisplay(id));
             if (apps.isActive()) apps.displayChanged(id);
             // A resized display (a receiver moving to the cable, a window resized) relaunches the app on it, and Android
             // hands the focus to the phone's screen meanwhile, where this window takes none: keys then wait for a window
@@ -725,6 +731,7 @@ public class XDeskActivity extends Activity {
 
     private final AppSession.Listener appListener = new AppSession.Listener() {
         @Override public void onInjectorSourceChanged() {
+            MonitorBridge.get(XDeskActivity.this).check();
             ShellActivation shell = apps.shell();
             // 配对成功了：配对页不再有用，改成显示启动的进度或问题
             boolean pairedNow = activation != null && activation.isShowing() && shell.isPaired() && !shell.isPairing();
@@ -819,6 +826,7 @@ public class XDeskActivity extends Activity {
 
     private final WirelessDisplay.Listener wirelessListener = new WirelessDisplay.Listener() {
         @Override public void onWirelessChanged() {
+            MonitorBridge.get(XDeskActivity.this).wirelessChanged();
             audioRoute.setWireless(wireless.capturesSound());
             updateStatus();
             if (wireless.isActive()) stopAutoReceiver();
@@ -1767,6 +1775,10 @@ public class XDeskActivity extends Activity {
         for (Display d : displays.getDisplays()) if (TargetDisplay.isReal(d)) realDisplays.add(d.getDisplayId());
         Display car = TargetDisplay.car(displays);
         if (car != null) carSeen = car.getDisplayId();
+        // As for the wireless display: the system may tell of it before it is known as XDesk's
+        MonitorBridge.get(this).setListener(id -> {
+            if (!realDisplays.contains(id)) displayListener.onDisplayAdded(id);
+        });
         CarActivity.setListener(this::carChanged);
         final Context app = getApplicationContext();
         MainActivity.displayAllowed = id -> TargetDisplay.allowsDesktop(app, id);
@@ -1856,6 +1868,7 @@ public class XDeskActivity extends Activity {
         if (session.isActive()) ui.post(syncTermux);
         ensureDashboard();
         apps.activateIfPaired();
+        MonitorBridge.get(this).check();
         // 从系统设置或 Shizuku 授权回来、或装好缺的 App 回来时接着走
         resumeRunCommand();
         if (pendingApp != null) {
@@ -1983,6 +1996,7 @@ public class XDeskActivity extends Activity {
             if (d != null) apps.setImeOnDisplay(d.getDisplayId(), false);
         }
         displays.unregisterDisplayListener(displayListener);
+        MonitorBridge.get(this).setListener(null);
         SplitStageActivity.observe(null);  // the stage, if it outlives this window, gets along without it
         CarActivity.setListener(null);
         ui.removeCallbacks(checkGamepad);

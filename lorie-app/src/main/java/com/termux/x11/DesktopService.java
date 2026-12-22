@@ -139,6 +139,7 @@ public class DesktopService extends Service {
             DashboardActivity.closeIfAlive();
             // 结束 XDesk 也结束无线投屏，接收端回到等待画面
             WirelessDisplay.get(app).stop();
+            MonitorBridge.get(app).end();
             app.stopService(new Intent(app, DesktopService.class));
             ending = false;
         });

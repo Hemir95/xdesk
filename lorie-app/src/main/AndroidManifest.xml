@@ -40,7 +40,7 @@
         <meta-data android:name="com.samsung.android.multidisplay.keep_process_alive" android:value="false" />
         <activity
             android:name="com.termux.x11.XDeskActivity"
-            android:label="XDesk"
+            android:label="XDesk Monitor"
             android:icon="@mipmap/xdesk_icon"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:launchMode="singleTask"
@@ -85,7 +85,7 @@
         <!-- 外接屏最底层的仪表盘。自己一个任务，不进最近任务 -->
         <activity
             android:name="com.termux.x11.DashboardActivity"
-            android:label="XDesk"
+            android:label="XDesk Monitor"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:launchMode="singleTask"
             android:taskAffinity=".XDeskDashboard"
@@ -95,7 +95,7 @@
         <!-- DISPLAY.md §15 的分屏原型：外接屏上两个虚拟显示器并排，各跑一个安卓应用，画面由这个窗口画 -->
         <activity
             android:name="com.termux.x11.SplitStageActivity"
-            android:label="XDesk"
+            android:label="XDesk Monitor"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:launchMode="singleTask"
             android:taskAffinity=".XDeskSplit"
@@ -139,7 +139,7 @@
         <!-- Android Auto 停车时的入口（手机 Android 15 以上）。Android Auto 目前只开放游戏这一类，所以 application 标了 game -->
         <activity
             android:name="com.termux.x11.CarActivity"
-            android:label="XDesk"
+            android:label="XDesk Monitor"
             android:icon="@mipmap/xdesk_icon"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:launchMode="singleTask"

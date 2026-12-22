@@ -1,0 +1,56 @@
+name: Fork build
+
+# Builds the signed APK of this branch as an artifact. Nothing is published.
+on:
+  push:
+    branches: [android17-monitor]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: false
+        fetch-depth: 1
+        persist-credentials: false
+    - uses: gradle/actions/wrapper-validation@v6.4.1
+    - uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+    - name: Fetch submodules
+      run: git submodule update --init --recursive --jobs 8 --depth 1
+    - uses: actions/checkout@v7
+      with:
+        repository: n2ray/termux-va
+        ref: faf10039dfc41756d16139926d323374811a322a
+        path: build/termux-va-src
+        persist-credentials: false
+    - name: Build the MediaCodec service for the built-in Linux
+      run: |
+        src=build/termux-va-src
+        cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+        "$cc" -std=c11 -O2 -fPIE -pie -Wl,-z,max-page-size=16384 -I"$src/common" "$src/daemon/termux-va.c"           -o lorie-app/src/main/jniLibs/arm64-v8a/libtermux_va.so -lmediandk -llog -landroid
+    - name: Build
+      env:
+        KEYSTORE_B64: ${{ secrets.XDESK_KEYSTORE_B64 }}
+        XDESK_KEYSTORE_PASSWORD: ${{ secrets.XDESK_KEYSTORE_PASSWORD }}
+        XDESK_KEY_ALIAS: ${{ secrets.XDESK_KEY_ALIAS }}
+      run: |
+        [ -n "$KEYSTORE_B64" ] || { echo "No signing key"; exit 1; }
+        export XDESK_KEYSTORE="$RUNNER_TEMP/fork.p12"
+        echo "$KEYSTORE_B64" | base64 -d > "$XDESK_KEYSTORE"
+        ./gradlew -PxdeskVersion=0.9.1 :input-core:test :lorie-app:assembleStandaloneRelease
+        rm -f "$XDESK_KEYSTORE"
+        mkdir out
+        cp lorie-app/build/outputs/apk/standalone/release/termux-x11-universal-release.apk out/xdesk-monitor.apk
+        (cd out && sha256sum xdesk-monitor.apk > SHA256SUMS)
+    - uses: actions/upload-artifact@v7
+      with:
+        name: xdesk-monitor
+        path: out/
