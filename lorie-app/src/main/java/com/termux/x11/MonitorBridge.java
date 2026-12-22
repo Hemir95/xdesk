@@ -39,8 +39,8 @@ final class MonitorBridge {
     }
 
     private static final String TAG = "XDeskBridge";
-    /** Display.TYPE_EXTERNAL, hidden. */
-    private static final int TYPE_EXTERNAL = 2;
+    /** Display.TYPE_EXTERNAL and TYPE_WIFI (Miracast), hidden. */
+    private static final int TYPE_EXTERNAL = 2, TYPE_WIFI = 3;
     private static final int ANDROID_17 = 37;
     private static final long INJECTOR_MS = 15000, RETRY_MS = 1500;
 
@@ -94,11 +94,12 @@ final class MonitorBridge {
         return panel != null ? panel : d;
     }
 
-    /** A wired monitor on which the system lets no activity start. */
+    /** A wired or Miracast monitor on which the system lets no activity start. */
     static boolean needed(Display d) {
         if (Build.VERSION.SDK_INT < ANDROID_17 || d == null || d.getDisplayId() == Display.DEFAULT_DISPLAY) return false;
         try {
-            if ((Integer) HiddenApiBypass.invoke(Display.class, d, "getType") != TYPE_EXTERNAL) return false;
+            int type = (Integer) HiddenApiBypass.invoke(Display.class, d, "getType");
+            if (type != TYPE_EXTERNAL && type != TYPE_WIFI) return false;
         } catch (Throwable e) {
             return false;
         }
